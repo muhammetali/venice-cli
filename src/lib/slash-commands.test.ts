@@ -184,3 +184,9 @@ test('/settings offers shellreply with on and off', () => {
   assert.ok(values('/settings ').includes('/settings shellreply '));
   assert.deepEqual(values('/settings shellreply '), ['/settings shellreply on', '/settings shellreply off']);
 });
+
+test('/jobs and /kill parse their job number', () => {
+  assert.deepEqual(parseSlashCommand('/jobs'), { kind: 'jobs', id: undefined });
+  assert.deepEqual(parseSlashCommand('/jobs 2'), { kind: 'jobs', id: '2' });
+  assert.deepEqual(parseSlashCommand('/kill 1'), { kind: 'kill', id: '1' });
+});

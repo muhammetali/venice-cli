@@ -165,7 +165,8 @@ Apply this change? (y)es, (n)o, (a)lways for this file y
 - **`/undo`** reverts the files the model changed in its last turn (new files are deleted); run it again for the turn before. A file that changed since is left alone and reported.
 - It works only inside the folder; `../` and symbolic links cannot leave it. `.env` files (except `.env.example`), private keys, `.credentials*`, `.git` and `node_modules` are blocked for reading, listing, writing and `@` attachments.
 - `@path` attaches a file, image, audio or video to your message (paths relative to the folder, or `~/...`).
-- `!command` runs a shell command in the folder (`!npm test`, `!git status`). Its output shows as it comes; then the model reads it (up to 30,000 characters, colours removed) and replies, so when it asks you to run something it carries on by itself. With `/settings shellreply off` it reads the output only with your next message instead. Ctrl+C stops the command, not the session. The command uses your shell and can read the keyboard.
+- `!command` runs a shell command in the folder (`!npm test`, `!git status`). Its output shows as it comes; then the model reads it (up to 30,000 characters, colours removed) and replies, so when it asks you to run something it carries on by itself. With `/settings shellreply off` it reads the output only with your next message instead. Ctrl+C stops the command (and what it started), not the session. Commands have no keyboard input.
+  - **Long-running commands** (an emulator, a dev server): while one runs, the box shows `ctrl+c stops it · ctrl+b sends it to the background`. Ctrl+B gives you the prompt back while it keeps running, and the model learns it is running with its output so far. A command ending in `&` goes to the background by itself. `/jobs` lists them, `/jobs <n>` shows the last lines of one's output, `/kill <n>` stops it. When one ends, a line says so and the model gets its result with your next message. They are stopped when the session ends.
   - **sudo**: when a command needs your password, a system dialog asks for it instead of the terminal. On macOS this is a password window, or Touch ID if it is set up for sudo (`/etc/pam.d/sudo_local` with `pam_tid.so`; the session shows how once if it is not). On Linux it is zenity, kdialog or an ssh-askpass, and a fingerprint reader works if PAM has it for sudo. The password goes from the dialog straight to sudo and never through the CLI. Without a desktop session, sudo asks in the terminal as usual.
   - Keep in mind that the output is shared with the model, including anything secret a command prints.
 - Pasting never submits the prompt. A pasted line goes in as it is; several lines show as `[Pasted text #1 +12 lines]` and are sent in full when you press Enter.
@@ -179,6 +180,7 @@ Apply this change? (y)es, (n)o, (a)lways for this file y
   - `/status`: show the model, context, API key, tier, balance and rate limits.
   - `/permissions [args]`: show or change the permission mode and rules (see above).
   - `/undo`: revert the model's last file changes.
+  - `/jobs [n]`, `/kill <n>`: shell commands in the background (see `!command`).
   - `/settings [key value]`: show or change the saved settings `model`, `effort`, `mode`, `statusline`, `autosave` and `shellreply`.
   - `/usage`: show the tokens used in this session.
   - `/exit` (`/quit`, Ctrl+D): quit.

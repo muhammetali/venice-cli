@@ -37,11 +37,13 @@ import {
   pasteInsertion,
   PasteStore,
 } from '../lib/paste.js';
+import { backgroundNote, finishedNote, formatJobs, ShellJobs, tailLines, type ShellJob } from '../lib/shell-jobs.js';
 import {
   describeResult,
   parseShellLine,
   runShellCommand,
   shellNote,
+  startShellCommand,
   SudoDialog,
   TOUCH_ID_TIP,
   touchIdForSudo,
@@ -116,6 +118,10 @@ const RESUME_LIST_LENGTH = 10;
 const MODEL_LIST_LENGTH = 30;
 const GIT_INFO_TTL_MS = 5000;
 const MENU_LABEL_WIDTH = 24;
+/** Lines of a background job's output /jobs <n> shows. */
+const JOB_TAIL_LINES = 40;
+/** How long output may stay open after the shell exited before the command counts as left running. */
+const LEFT_RUNNING_GRACE_MS = 500;
 
 export { parseSlashCommand, SESSION_HELP, type SlashCommand } from '../lib/slash-commands.js';
 
@@ -408,6 +414,9 @@ export async function runSession(options: SessionOptions): Promise<void> {
   let panel: BottomPanel | undefined;
   /** A question (the main prompt or an approval) is open. */
   let questionOpen = false;
+  /** The !command running in the foreground: Ctrl+C stops it, Ctrl+B sends it to the background. */
+  let foreground: { stop: () => void; background: () => void } | undefined;
+  const jobs = new ShellJobs();
   let inputPrompt = '> ';
   const rl = readline.createInterface({
     input: keys,
@@ -434,6 +443,11 @@ export async function runSession(options: SessionOptions): Promise<void> {
     // The terminal's answer to the panel's cursor position question.
     const report = /^\x1b\[(\d+);(\d+)R$/.exec(sequence);
     if (report && panel?.cursorReport(Number(report[1]), Number(report[2]))) return;
+    if (foreground) {
+      if (key?.ctrl && key.name === 'c') foreground.stop();
+      else if (key?.ctrl && key.name === 'b') foreground.background();
+      return; // the command has no keyboard; nothing else is typed while it runs
+    }
     // While a reply is written only Ctrl+C counts (it stops the reply).
     if (panel && !questionOpen && !(key?.ctrl && key.name === 'c')) return;
     const pasted = collector.key(key?.name, sequence);
@@ -582,6 +596,8 @@ export async function runSession(options: SessionOptions): Promise<void> {
           if (items.length > 0) extra.push(...formatMenu(items, columns, paint, menu.selected));
           else if (typed.trimStart().startsWith('!')) extra.push(cutToWidth(c.cyan('! shell command') + c.dim(shellHint()), columns));
           else if (policy.mode !== 'ask') extra.push(modeHint(policy.mode, columns));
+        } else if (!active && foreground) {
+          extra.push(cutToWidth(c.cyan('running') + c.dim(' · ctrl+c stops it · ctrl+b sends it to the background'), columns));
         }
         return { extra, status: settings.statusline ? statusLines(columns) : [] };
       },
@@ -813,6 +829,67 @@ export async function runSession(options: SessionOptions): Promise<void> {
     }
     const filter = terminalFilter(process.stdout);
     let lastChunk = '';
+    const show = (chunk: string) => {
+      lastChunk = chunk;
+      process.stdout.write(filter(chunk));
+    };
+    const env = sudoDialog ? sudoDialog.env() : process.env;
+    // sudo without a dialog has to ask in the terminal: hand the terminal over.
+    if (usesSudo(shellCommand) && !sudoDialog) return runInTerminal(shellCommand, env, show, () => lastChunk);
+
+    let job: ShellJob | undefined;
+    const handle = startShellCommand(shellCommand, {
+      cwd: workspace.root,
+      env,
+      onOutput: (chunk) => {
+        if (job?.foreground !== false) show(chunk);
+      },
+    });
+    job = jobs.add(shellCommand, handle);
+    const started = job;
+    let stops = 0;
+    let toBackground = () => {};
+    const backgrounded = new Promise<'background'>((resolve) => {
+      toBackground = () => resolve('background');
+    });
+    foreground = {
+      // A second Ctrl+C does not ask.
+      stop: () => handle.stop(stops++ === 0 ? 'SIGINT' : 'SIGKILL'),
+      background: toBackground,
+    };
+    // The shell ended but something it started still holds the output ("emulator &").
+    void handle.exited.then(() => setTimeout(() => {
+      if (started.result === undefined) toBackground();
+    }, LEFT_RUNNING_GRACE_MS));
+    panel?.render();
+    const outcome = await Promise.race([handle.done, backgrounded]);
+    foreground = undefined;
+    panel?.render();
+    if (lastChunk && !lastChunk.endsWith('\n')) process.stdout.write('\n');
+
+    if (outcome === 'background') {
+      started.foreground = false;
+      console.log(c.dim(`  [${started.id}] runs in the background · /jobs ${started.id} shows its output · /kill ${started.id} stops it`));
+      void handle.done.then((result) => {
+        const line = `${(result.code === 0 ? c.dim : c.yellow)(`  [${started.id}] ended (${describeResult(result)}): ${terminalSafe(started.command)}`)}\n`;
+        if (panel) panel.print(line);
+        else process.stdout.write(line);
+        agent.note(finishedNote(started, result));
+      });
+      return backgroundNote(started, handle.output());
+    }
+    const later = settings.shellreply === false ? ' · the model reads this with your next message' : '';
+    console.log((outcome.code === 0 ? c.dim : c.yellow)(`  (${describeResult(outcome)}${later})`));
+    return shellNote(shellCommand, outcome);
+  };
+
+  /** Runs a command that needs the terminal (sudo asking for a password there); it cannot go to the background. */
+  const runInTerminal = async (
+    shellCommand: string,
+    env: NodeJS.ProcessEnv,
+    show: (chunk: string) => void,
+    last: () => string
+  ): Promise<string> => {
     // The terminal sends Ctrl+C to the command and to this process alike.
     // The CLI's own SIGINT handler would exit, so it is set aside until the
     // command ends: Ctrl+C stops the command, not the session.
@@ -824,19 +901,11 @@ export async function runSession(options: SessionOptions): Promise<void> {
     if (process.stdin.isTTY) process.stdin.setRawMode(false);
     process.stdin.pause();
     try {
-      const result = await runShellCommand(shellCommand, {
-        cwd: workspace.root,
-        env: sudoDialog ? sudoDialog.env() : process.env,
-        onOutput: (chunk) => {
-          lastChunk = chunk;
-          process.stdout.write(filter(chunk));
-        },
-      });
+      const result = await runShellCommand(shellCommand, { cwd: workspace.root, env, onOutput: show, interactive: true });
       // The terminal echoes ^C without a newline.
-      if ((lastChunk && !lastChunk.endsWith('\n')) || result.signal === 'SIGINT') process.stdout.write('\n');
-      const ok = result.code === 0;
+      if ((last() && !last().endsWith('\n')) || result.signal === 'SIGINT') process.stdout.write('\n');
       const later = settings.shellreply === false ? ' · the model reads this with your next message' : '';
-      console.log((ok ? c.dim : c.yellow)(`  (${describeResult(result)}${later})`));
+      console.log((result.code === 0 ? c.dim : c.yellow)(`  (${describeResult(result)}${later})`));
       return shellNote(shellCommand, result);
     } finally {
       process.off('SIGINT', ignoreInterrupt);
@@ -846,6 +915,9 @@ export async function runSession(options: SessionOptions): Promise<void> {
       if (process.stdout.isTTY) process.stdout.write(ENABLE_BRACKETED_PASTE);
     }
   };
+
+  const stopJobs = () => jobs.stopAll('SIGTERM');
+  process.on('exit', stopJobs);
 
   const printSettings = () => {
     const row = (label: string, value: string) => console.log(`  ${c.cyan(label.padEnd(11))} ${value}`);
@@ -1106,6 +1178,36 @@ export async function runSession(options: SessionOptions): Promise<void> {
       case 'undo':
         undo();
         return;
+      case 'jobs': {
+        const listed = jobs.background();
+        if (!command.id) {
+          if (listed.length === 0) {
+            console.log(c.dim('No shell commands in the background. Ctrl+B sends a running !command there.'));
+            return;
+          }
+          for (const row of formatJobs(listed)) console.log(terminalSafe(row));
+          console.log(c.dim('/jobs <n> shows the output of one, /kill <n> stops it.'));
+          return;
+        }
+        const job = jobs.get(Number(command.id));
+        if (!job || job.foreground) throw new Error(`There is no background job ${command.id}. /jobs lists them.`);
+        console.log(c.dim(`[${job.id}] ${terminalSafe(job.command)}`));
+        const output = job.handle.output();
+        console.log(output.trim() ? terminalSafe(tailLines(output, JOB_TAIL_LINES)) : c.dim('(no output yet)'));
+        if (job.result) console.log(c.dim(`(${describeResult(job.result)})`));
+        return;
+      }
+      case 'kill': {
+        const job = command.id ? jobs.get(Number(command.id)) : undefined;
+        if (!job || job.foreground) throw new Error(command.id ? `There is no background job ${command.id}. /jobs lists them.` : 'Give the job number: /kill <n>');
+        if (job.result) {
+          console.log(c.dim(`[${job.id}] has already ended (${describeResult(job.result)}).`));
+          return;
+        }
+        job.handle.stop('SIGTERM');
+        console.log(c.dim(`Stopping [${job.id}] ${terminalSafe(job.command)}`));
+        return;
+      }
       case 'usage':
         console.log(c.dim(`Tokens this session: ${agent.usage.prompt_tokens} in, ${agent.usage.completion_tokens} out`));
         console.log(c.dim(`Context now: about ${formatTokens(agent.contextTokens)} tokens`));
@@ -1117,6 +1219,9 @@ export async function runSession(options: SessionOptions): Promise<void> {
   }
 
   panel?.stop();
+  process.off('exit', stopJobs);
+  const stopped = stopJobs();
+  if (stopped > 0) console.log(c.dim(`Stopped ${stopped} background command${stopped === 1 ? '' : 's'}.`));
   rl.close();
   process.stdin.off('keypress', onStdinKey);
   if (process.stdin.isTTY) process.stdin.setRawMode(false);

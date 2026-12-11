@@ -24,6 +24,8 @@ export const SLASH_COMMANDS: readonly SlashCommandInfo[] = [
   { name: 'status', description: 'Model, context, API key, balance and rate limits' },
   { name: 'permissions', aliases: ['perms'], args: '[args]', description: 'Show or change the permission mode and rules' },
   { name: 'undo', description: "Revert the files changed in the model's last turn" },
+  { name: 'jobs', args: '[n]', description: 'Shell commands in the background, or the output of one' },
+  { name: 'kill', args: '<n>', description: 'Stop a shell command running in the background' },
   { name: 'settings', aliases: ['config'], args: '[key value]', description: 'Show or change saved settings' },
   { name: 'usage', description: 'Tokens used in this session' },
   { name: 'exit', aliases: ['quit'], description: 'Quit (or Ctrl+D)' },
@@ -57,6 +59,7 @@ function helpText(): string {
     'Attach a file or image by writing @path, e.g. "summarise @report.pdf".',
     '!command runs a shell command in the folder, e.g. "!npm test"; the model reads',
     'its output and replies (/settings shellreply off: only with your next message).',
+    'While it runs, Ctrl+B sends it to the background (/jobs, /kill); so does a trailing &.',
     'sudo asks for the password in a dialog.',
     'The model can list and read files in the folder. In ask mode every write is',
     'shown as a diff and needs your approval; Shift+Tab switches between ask,',
@@ -78,6 +81,8 @@ export type SlashCommand =
   | { kind: 'settings'; key?: string; value?: string }
   | { kind: 'permissions'; args?: string }
   | { kind: 'undo' }
+  | { kind: 'jobs'; id?: string }
+  | { kind: 'kill'; id?: string }
   | { kind: 'exit' }
   | { kind: 'unknown'; name: string };
 
@@ -121,6 +126,10 @@ export function parseSlashCommand(line: string): SlashCommand | undefined {
       return { kind: 'permissions', args: remainder };
     case 'undo':
       return { kind: 'undo' };
+    case 'jobs':
+      return { kind: 'jobs', id: rest[0] };
+    case 'kill':
+      return { kind: 'kill', id: rest[0] };
     case 'exit':
       return { kind: 'exit' };
     default:
@@ -149,7 +158,7 @@ export interface SuggestionContext {
   effortSupported?: boolean;
 }
 
-export const MAX_SUGGESTIONS = 12;
+export const MAX_SUGGESTIONS = 14;
 
 const MODE_VALUES = PERMISSION_MODES.map((value) => ({ value, description: PERMISSION_MODE_DESCRIPTIONS[value] }));
 const PERMISSION_OPTIONS = [

@@ -52,7 +52,7 @@ test('runShellCommand runs in the folder, streams and captures both streams, and
   try {
     const chunks: string[] = [];
     const result = await runShellCommand('pwd; echo out; printf "\\033[31mred\\033[0m\\n"; echo err 1>&2; exit 3', {
-      cwd: dir, stdin: 'ignore', onOutput: (chunk) => chunks.push(chunk),
+      cwd: dir, onOutput: (chunk) => chunks.push(chunk),
     });
     assert.equal(result.code, 3);
     assert.equal(result.signal, null);
@@ -67,7 +67,7 @@ test('runShellCommand runs in the folder, streams and captures both streams, and
 });
 
 test('a command stopped by a signal is reported as such', { skip: !posix }, async () => {
-  const result = await runShellCommand('kill -TERM $$', { cwd: os.tmpdir(), stdin: 'ignore' });
+  const result = await runShellCommand('kill -TERM $$', { cwd: os.tmpdir() });
   assert.equal(result.code, null);
   assert.equal(result.signal, 'SIGTERM');
   assert.match(describeResult(result), /^stopped by SIGTERM/);
@@ -117,7 +117,7 @@ test('the sudo shim adds -A unless the command chose how sudo asks', { skip: !po
     fs.writeFileSync(realSudo, '#!/bin/sh\necho "args: $*"\n', { mode: 0o755 });
     const shim = path.join(dir, 'sudo');
     fs.writeFileSync(shim, sudoShimScript(realSudo), { mode: 0o755 });
-    const run = async (args: string) => (await runShellCommand(`'${shim}' ${args}`, { cwd: dir, stdin: 'ignore' })).output.trim();
+    const run = async (args: string) => (await runShellCommand(`'${shim}' ${args}`, { cwd: dir })).output.trim();
     assert.equal(await run('ls -la'), 'args: -A ls -la');
     assert.equal(await run('-u bob whoami'), 'args: -A -u bob whoami');
     assert.equal(await run('-S ls'), 'args: -S ls');

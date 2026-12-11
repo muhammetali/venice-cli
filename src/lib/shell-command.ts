@@ -80,29 +80,57 @@ export interface ShellOptions {
   env?: NodeJS.ProcessEnv;
   /** Each piece of output as it comes, colours included. */
   onOutput?: (chunk: string) => void;
-  /** 'inherit' lets the command read the keyboard; tests use 'ignore'. */
-  stdin?: 'inherit' | 'ignore';
+  /**
+   * true: the command gets the terminal's keyboard and stays in the
+   * session's process group (Ctrl+C reaches it from the terminal). Used only
+   * when sudo has to ask in the terminal. false (default): no keyboard, its
+   * own process group, so the session can send it to the background and
+   * stop it together with everything it started.
+   */
+  interactive?: boolean;
 }
 
-/** Runs `command` with the user's shell. Never rejects: a shell that cannot start gives exit code 127. */
-export function runShellCommand(command: string, options: ShellOptions): Promise<ShellResult> {
+/** A running command. */
+export interface ShellHandle {
+  readonly pid: number | undefined;
+  /** Settles when the command has exited and its output is closed. */
+  readonly done: Promise<ShellResult>;
+  /** Settles when the shell has exited, even if something it started still holds the output. */
+  readonly exited: Promise<void>;
+  /** The output so far, without colours. */
+  output(): string;
+  /** Signals the command and everything it started (its process group). */
+  stop(signal?: NodeJS.Signals): void;
+}
+
+/** Starts `command` with the user's shell. `done` never rejects: a shell that cannot start gives exit code 127. */
+export function startShellCommand(command: string, options: ShellOptions): ShellHandle {
   const started = Date.now();
   const capture = new OutputCapture();
   const shell = process.platform === 'win32' ? undefined : process.env.SHELL || '/bin/sh';
-  return new Promise((resolve) => {
-    const child = shell
-      ? spawn(shell, ['-c', command], { cwd: options.cwd, env: options.env ?? process.env, stdio: [options.stdin ?? 'inherit', 'pipe', 'pipe'] })
-      : spawn(command, { cwd: options.cwd, env: options.env ?? process.env, stdio: [options.stdin ?? 'inherit', 'pipe', 'pipe'], shell: true });
-    const onData = (chunk: string) => {
-      capture.append(chunk);
-      options.onOutput?.(chunk);
-    };
-    child.stdout?.setEncoding('utf8').on('data', onData);
-    child.stderr?.setEncoding('utf8').on('data', onData);
-    let failed: Error | undefined;
-    child.on('error', (error) => {
-      failed = error;
-    });
+  const interactive = options.interactive === true;
+  const spawnOptions = {
+    cwd: options.cwd,
+    env: options.env ?? process.env,
+    stdio: [interactive ? 'inherit' : 'ignore', 'pipe', 'pipe'] as ('inherit' | 'ignore' | 'pipe')[],
+    detached: !interactive && process.platform !== 'win32',
+  };
+  const child = shell ? spawn(shell, ['-c', command], spawnOptions) : spawn(command, { ...spawnOptions, shell: true });
+  const onData = (chunk: string) => {
+    capture.append(chunk);
+    options.onOutput?.(chunk);
+  };
+  child.stdout?.setEncoding('utf8').on('data', onData);
+  child.stderr?.setEncoding('utf8').on('data', onData);
+  let failed: Error | undefined;
+  child.on('error', (error) => {
+    failed = error;
+  });
+  const exited = new Promise<void>((resolve) => {
+    child.on('exit', () => resolve());
+    child.on('error', () => resolve());
+  });
+  const done = new Promise<ShellResult>((resolve) => {
     child.on('close', (code, signal) => {
       if (failed) onData(`${failed.message}\n`);
       resolve({
@@ -113,6 +141,26 @@ export function runShellCommand(command: string, options: ShellOptions): Promise
       });
     });
   });
+  return {
+    pid: child.pid,
+    done,
+    exited,
+    output: () => stripVTControlCharacters(capture.text),
+    stop: (signal: NodeJS.Signals = 'SIGTERM') => {
+      if (child.pid === undefined) return;
+      try {
+        if (spawnOptions.detached) process.kill(-child.pid, signal);
+        else child.kill(signal);
+      } catch {
+        // Already gone.
+      }
+    },
+  };
+}
+
+/** Runs `command` to the end. */
+export function runShellCommand(command: string, options: ShellOptions): Promise<ShellResult> {
+  return startShellCommand(command, options).done;
 }
 
 /** One line for the end of a command: "exit 0 · 1.2s". */
