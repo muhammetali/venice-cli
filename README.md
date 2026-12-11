@@ -176,15 +176,15 @@ Apply this change? (y)es, (n)o, (a)lways for this file y
 - Commands:
   - `/help`: list the commands.
   - `/new` (`/clear`): start a new conversation.
-  - `/resume [n|id]`: list this folder's saved sessions, or continue one.
+  - `/resume [n|id]`: pick one of this folder's saved sessions to continue.
   - `/compact [focus]`: replace the conversation with a summary to free context.
-  - `/model [id]`: list the models, or switch to one.
-  - `/effort [level]`: set the reasoning effort. Whether a model takes one comes from Venice's model list (`supportsReasoningEffort`). For a model without it the status bar shows `effort n/a`, no levels are offered and none is sent; your choice is kept and comes back with a model that has it. `/effort` alone also names the models that support it.
+  - `/model [id]`: pick the model for this session.
+  - `/effort [level]`: set the reasoning effort. Whether a model takes one comes from Venice's model list (`supportsReasoningEffort`). For a model without it the status bar shows `effort n/a`, no levels are offered and none is sent; your choice is kept and comes back with a model that has it; `/effort` alone then names the models that support it.
   - `/status`: show the model, context, API key, tier, balance and rate limits.
-  - `/permissions [args]`: show or change the permission mode and rules (see above).
+  - `/permissions [args]`: show the mode and the rules, then change the mode, add a rule (`add` → allow/deny → read/write/run → pattern) or remove one (see above).
   - `/undo`: revert the model's last file changes.
   - `/jobs [n]`, `/kill <n>`: shell commands in the background (see `!command`).
-  - `/settings [key value]`: show or change the saved settings `model`, `effort`, `mode`, `statusline`, `autosave` and `shellreply`.
+  - `/settings [key value]`: show the saved settings `model`, `effort`, `mode`, `statusline`, `autosave` and `shellreply`, and change one.
   - `/usage`: show the tokens used in this session.
   - `/exit` (`/quit`, Ctrl+D): quit.
 
@@ -196,6 +196,7 @@ Apply this change? (y)es, (n)o, (a)lways for this file y
   - Esc closes the menu.
 
   Once the arrows browse history, they keep browsing it. A unique start of a name also runs it (`/res 2`).
+- **Pickers:** `/resume`, `/model`, `/effort`, `/settings`, `/permissions`, `/jobs` and `/kill` run alone open a list under the box instead of asking for a number: ↑/↓ move (long lists scroll), typing filters (from three letters also by description, e.g. a session's title), Enter picks, Esc cancels. The highlight starts on the value in use. Steps follow one another: `/settings` → `effort` → `high`, or `/permissions` → `add` → `allow` → `run`, where the last step asks you to type the pattern. Typing the whole command (`/model kimi-k3`) still works, and without a terminal the lists are printed as before.
 - The prompt box stays at the bottom of the terminal, as in other AI CLIs: the conversation scrolls above it, and pressing Enter never moves it. Your message goes into the conversation as `> message` and the box empties. The menu opens under the box, and approval questions are asked in it too. Under the box, a two-line status bar after [avenoxstatusline](https://github.com/muhammetali/avenoxstatusline) shows:
 
   ```

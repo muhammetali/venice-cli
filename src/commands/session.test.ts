@@ -232,3 +232,14 @@ test('parseSettingChange reads shellreply as a switch', () => {
   assert.deepEqual(parseSettingChange('shellreply', 'off'), { key: 'shellreply', value: false });
   assert.throws(() => parseSettingChange('shellreply', 'maybe'), /on or off/);
 });
+
+test('formatMenu scrolls a long list around the highlight and says where it is', () => {
+  const plain = { cyan: (t: string) => `<${t}>`, dim: (t: string) => t };
+  const items = Array.from({ length: 30 }, (_, i) => ({ label: `m${i}` }));
+  const lines = formatMenu(items, 80, plain, 12, 10);
+  assert.equal(lines.length, 11);
+  assert.equal(lines[0].trim(), 'm7');
+  assert.ok(lines.some((line) => line.startsWith('<❯ ><m12>')));
+  assert.equal(lines[10], '  13/30 · ↑↓ more · type to filter');
+  assert.equal(formatMenu(items.slice(0, 3), 80, plain, 0, 10).length, 3, 'a short list has no position line');
+});

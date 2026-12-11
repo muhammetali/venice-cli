@@ -71,14 +71,20 @@ import {
 } from '../lib/status-line.js';
 import { PassThrough } from 'node:stream';
 import {
+  argumentHint,
   completeSlashLine,
+  MAX_SUGGESTIONS,
   menuKey,
+  menuWindow,
   newMenuState,
   parseSlashCommand,
+  pickerSelection,
+  pickerStart,
   SESSION_HELP,
   SETTING_KEYS,
   slashSuggestions,
   type MenuKey,
+  type SettingKey,
   type SlashCommand,
   type SuggestionContext,
 } from '../lib/slash-commands.js';
@@ -224,13 +230,26 @@ export function relativeTime(iso: string, now = Date.now()): string {
   return iso.slice(0, 10);
 }
 
+/** "5m ago, 3 messages, 1a2b3c4d": how old and how long a saved session is. */
+export function sessionDetail(session: SessionRecord, now = Date.now()): string {
+  const count = session.messages.filter((message) => message.role === 'user').length;
+  const plural = count === 1 ? 'message' : 'messages';
+  return `${relativeTime(session.updatedAt, now)}, ${count} ${plural}, ${session.id.slice(0, 8)}`;
+}
+
 /** The numbered list /resume prints. */
 export function formatSessionList(sessions: readonly SessionRecord[], now = Date.now()): string[] {
-  return sessions.map((session, index) => {
-    const count = session.messages.filter((message) => message.role === 'user').length;
-    const plural = count === 1 ? 'message' : 'messages';
-    return `${String(index + 1).padStart(2)}. ${session.title}  (${relativeTime(session.updatedAt, now)}, ${count} ${plural}, ${session.id.slice(0, 8)})`;
-  });
+  return sessions.map((session, index) => `${String(index + 1).padStart(2)}. ${session.title}  (${sessionDetail(session, now)})`);
+}
+
+/** "ctx 256k, effort, vision": what /model shows next to a model. */
+export function modelNotes(model: Model): string {
+  const context = modelContext(model);
+  return [
+    context ? `ctx ${formatTokens(context)}` : undefined,
+    supportsEffort(model) ? 'effort' : undefined,
+    model.model_spec?.capabilities?.supportsVision ? 'vision' : undefined,
+  ].filter(Boolean).join(', ');
 }
 
 function cutToWidth(text: string, width: number): string {
@@ -243,15 +262,23 @@ function cutToWidth(text: string, width: number): string {
   return `${cut}…`;
 }
 
-/** The menu under the prompt: the first suggestion highlighted, descriptions dimmed, every line within `columns`. */
+/**
+ * The menu under the prompt: the highlighted entry marked, descriptions
+ * dimmed, every line within `columns`. A list longer than `rows` shows the
+ * part around the highlight and a line saying where it is.
+ */
 export function formatMenu(
   suggestions: readonly { label: string; description?: string }[],
   columns: number,
   paint: Pick<Painter, 'cyan' | 'dim'>,
-  selected = 0
+  selected = 0,
+  rows = MAX_SUGGESTIONS
 ): string[] {
-  const labelWidth = Math.min(MENU_LABEL_WIDTH, Math.max(0, ...suggestions.map((item) => displayWidth(item.label))));
-  return suggestions.map((item, index) => {
+  const { start, end } = menuWindow(suggestions.length, selected, rows);
+  const shownItems = suggestions.slice(start, end);
+  const labelWidth = Math.min(MENU_LABEL_WIDTH, Math.max(0, ...shownItems.map((item) => displayWidth(item.label))));
+  const lines = shownItems.map((item, offset) => {
+    const index = start + offset;
     const label = cutToWidth(item.label, Math.max(1, Math.min(labelWidth, columns - 2)));
     const padded = label + ' '.repeat(Math.max(0, labelWidth - displayWidth(label)));
     const room = columns - 2 - labelWidth - 2;
@@ -260,6 +287,11 @@ export function formatMenu(
     const shown = highlighted ? paint.cyan(padded) : padded;
     return `${highlighted ? paint.cyan('❯ ') : '  '}${shown}${description ? `  ${paint.dim(description)}` : ''}`;
   });
+  if (suggestions.length > shownItems.length) {
+    const position = Math.min(selected, suggestions.length - 1) + 1;
+    lines.push(paint.dim(cutToWidth(`  ${position}/${suggestions.length} · ↑↓ more · type to filter`, columns)));
+  }
+  return lines;
 }
 
 /** The last reply of a resumed conversation (or its summary, after /compact), shortened to a few lines. */
@@ -398,15 +430,39 @@ export async function runSession(options: SessionOptions): Promise<void> {
 
   let catalog: Model[] | undefined;
   let recentSessions: SessionRecord[] | undefined;
+  /** The sessions /resume lists and numbers: the folder's newest, without this one. Cached while the prompt is open. */
+  const resumableSessions = (): SessionRecord[] => {
+    recentSessions ??= listSessions({ root: workspace.root })
+      .filter((session) => session.id !== sessionId)
+      .slice(0, RESUME_LIST_LENGTH);
+    return recentSessions;
+  };
+  const usableModels = () => (catalog ?? []).filter((model) => model.model_spec?.capabilities?.supportsFunctionCalling !== false);
+  /** The saved settings as /settings shows them: the one source for its list and its picker. */
+  function settingValues(): Record<SettingKey, string> {
+    return {
+      model: getDefaultModel(),
+      effort: settings.effort ?? 'default',
+      mode: settings.mode ?? 'ask',
+      statusline: settings.statusline ? 'on' : 'off',
+      autosave: settings.autosave ? 'on' : 'off',
+      shellreply: settings.shellreply === false ? 'off' : 'on',
+    };
+  }
+  /** Everything the menu and the pickers offer comes from here and from the command table. */
   const suggestionContext = (): SuggestionContext => ({
-    models: (catalog ?? [])
-      .filter((model) => model.model_spec?.capabilities?.supportsFunctionCalling !== false)
-      .map((model) => model.id),
+    models: usableModels().map((model) => model.id),
+    get modelNotes() {
+      return Object.fromEntries(usableModels().map((model) => [model.id, modelNotes(model)]));
+    },
     get sessions() {
-      recentSessions ??= listSessions({ root: workspace.root }).slice(0, RESUME_LIST_LENGTH);
-      return recentSessions;
+      const now = Date.now();
+      return resumableSessions().map((session) => ({ title: session.title, detail: sessionDetail(session, now) }));
     },
     effortSupported: effortSupport(modelInfo(agent.model)) !== 'no',
+    current: { model: agent.model, effort: agent.effort ?? 'default', mode: policy.mode, settings: settingValues() },
+    rules: policy.rules.map(formatRule),
+    jobs: jobs.background().map((job) => ({ id: job.id, command: job.command, running: job.result === undefined })),
   });
 
   // Keys reach readline through this stream, so the menu can take Up, Down,
@@ -430,6 +486,14 @@ export async function runSession(options: SessionOptions): Promise<void> {
   });
   const menu = newMenuState();
   let menuActive = false;
+  /** A picker is open: the line was started for the user, Enter takes the highlighted choice and Escape clears it. */
+  let picking = false;
+  /** The line the next prompt starts with (a picker). */
+  let startLine: string | undefined;
+  const clearLine = () => {
+    rl.write(null, { ctrl: true, name: 'e' });
+    rl.write(null, { ctrl: true, name: 'u' });
+  };
   readline.emitKeypressEvents(process.stdin);
   if (process.stdin.isTTY) process.stdin.setRawMode(true);
   // Bracketed paste: a pasted newline must not submit the prompt.
@@ -467,19 +531,41 @@ export async function runSession(options: SessionOptions): Promise<void> {
       panel?.render();
       return;
     }
+    if (picking && key?.name === 'escape') {
+      // Leaving a picker leaves nothing behind.
+      picking = false;
+      Object.assign(menu, newMenuState());
+      clearLine();
+      panel?.render();
+      return;
+    }
     const items = menuActive ? slashSuggestions(rl.line, suggestionContext()) : [];
     const action = menuActive ? menuKey(menu, key ?? {}, rl.line, items) : { type: 'pass' as const };
+    // In a picker Enter always takes the highlighted choice, also after typing to filter or after a step.
+    const keepPicking = () => {
+      if (picking) menu.moved = true;
+    };
+    // A new step of a picker starts on the value in use.
+    const startStep = () => {
+      if (picking) menu.selected = pickerSelection(slashSuggestions(rl.line, suggestionContext()));
+    };
     if (action.type === 'pass') {
       keys.write(sequence);
+      keepPicking();
       return;
     }
     if (action.type === 'fill' || action.type === 'submit') {
-      rl.write(null, { ctrl: true, name: 'e' });
-      rl.write(null, { ctrl: true, name: 'u' });
+      clearLine();
       rl.write(action.line);
     }
     if (action.type === 'submit') rl.write(null, { name: 'return' });
-    else panel?.render();
+    else {
+      if (action.type === 'fill') {
+        keepPicking();
+        startStep();
+      }
+      panel?.render();
+    }
   };
   process.stdin.on('keypress', onStdinKey);
   process.stdin.resume();
@@ -602,7 +688,11 @@ export async function runSession(options: SessionOptions): Promise<void> {
         if (active && menuActive) {
           const typed = rl.line;
           const items = menu.dismissed ? [] : slashSuggestions(typed, suggestionContext());
-          if (items.length > 0) extra.push(...formatMenu(items, columns, paint, menu.selected));
+          const hint = items.length === 0 ? argumentHint(typed, suggestionContext()) : undefined;
+          if (items.length > 0) {
+            extra.push(...formatMenu(items, columns, paint, menu.selected));
+            if (picking) extra.push(c.dim(cutToWidth('  enter picks · esc cancels', columns)));
+          } else if (hint) extra.push(cutToWidth(c.cyan(hint) + c.dim(picking ? ' · esc cancels' : ''), columns));
           else if (typed.trimStart().startsWith('!')) extra.push(cutToWidth(c.cyan('! shell command') + c.dim(shellHint()), columns));
           else if (policy.mode !== 'ask') extra.push(modeHint(policy.mode, columns));
         } else if (!active && foreground) {
@@ -620,12 +710,18 @@ export async function runSession(options: SessionOptions): Promise<void> {
   }
 
   /** Asks in the box; the answer is echoed into the conversation. */
-  const question = async (prompt: string, signal?: AbortSignal, echo = true): Promise<string> => {
+  const question = async (prompt: string, signal?: AbortSignal, echo = true, initial?: string): Promise<string> => {
     inputPrompt = prompt;
     questionOpen = true;
     panel?.beginInput();
     try {
-      const answer = await ask(rl, panel ? prompt : c.bold(prompt), signal);
+      const asked = ask(rl, panel ? prompt : c.bold(prompt), signal);
+      if (initial) {
+        rl.write(initial);
+        menu.selected = pickerSelection(slashSuggestions(initial, suggestionContext()));
+        panel?.render();
+      }
+      const answer = await asked;
       questionOpen = false;
       if (panel) panel.endInput(echo ? `${c.bold(prompt)}${terminalSafe(answer)}` : undefined);
       return answer;
@@ -749,13 +845,9 @@ export async function runSession(options: SessionOptions): Promise<void> {
       console.log(c.dim('The model list is not available. Change the model with /model <id>.'));
       return;
     }
-    const usable = catalog.filter((model) => model.model_spec?.capabilities?.supportsFunctionCalling !== false);
+    const usable = usableModels();
     for (const model of usable.slice(0, MODEL_LIST_LENGTH)) {
-      const notes = [
-        modelContext(model) ? `ctx ${formatTokens(modelContext(model)!)}` : undefined,
-        supportsEffort(model) ? 'effort' : undefined,
-        model.model_spec?.capabilities?.supportsVision ? 'vision' : undefined,
-      ].filter(Boolean).join(', ');
+      const notes = modelNotes(model);
       const marker = model.id === agent.model ? c.cyan('*') : ' ';
       console.log(`${marker} ${model.id}${notes ? c.dim(`  ${notes}`) : ''}`);
     }
@@ -1001,14 +1093,10 @@ export async function runSession(options: SessionOptions): Promise<void> {
   process.on('exit', stopJobs);
 
   const printSettings = () => {
-    const row = (label: string, value: string) => console.log(`  ${c.cyan(label.padEnd(11))} ${value}`);
-    row('model', `${getDefaultModel()} ${c.dim('(default for new sessions)')}`);
-    row('effort', settings.effort ?? 'default');
-    row('mode', `${settings.mode ?? 'ask'} ${c.dim('(permission mode for new sessions)')}`);
-    row('statusline', settings.statusline ? 'on' : 'off');
-    row('autosave', settings.autosave ? 'on' : 'off');
-    row('shellreply', settings.shellreply === false ? 'off' : 'on');
-    console.log(c.dim('Change one with /settings <key> <value>, e.g. /settings effort high'));
+    const values = settingValues();
+    const notes: Partial<Record<SettingKey, string>> = { model: '(default for new sessions)', mode: '(permission mode for new sessions)' };
+    for (const key of SETTING_KEYS) console.log(`  ${c.cyan(key.padEnd(11))} ${values[key]}${notes[key] ? ` ${c.dim(notes[key])}` : ''}`);
+    console.log(c.dim(panel ? 'Pick one below, or type /settings <key> <value>.' : 'Change one with /settings <key> <value>, e.g. /settings effort high'));
   };
 
   const changeSetting = async (key: string, value: string | undefined) => {
@@ -1094,10 +1182,15 @@ export async function runSession(options: SessionOptions): Promise<void> {
     let line: string;
     try {
       Object.assign(menu, newMenuState());
+      const initial = startLine;
+      startLine = undefined;
+      picking = initial !== undefined;
+      menu.moved = picking;
       menuActive = true;
       // The echo keeps placeholders such as [Pasted text #1 +3 lines]; the model gets the text.
-      const raw = await question('> ', undefined, false).finally(() => {
+      const raw = await question('> ', undefined, false, initial).finally(() => {
         menuActive = false;
+        picking = false;
       });
       line = pastes.expand(raw).trim();
       if (line !== '') panel?.print(`${c.bold('> ')}${terminalSafe(raw.trim())}\n`);
@@ -1120,6 +1213,10 @@ export async function runSession(options: SessionOptions): Promise<void> {
     const command = parseSlashCommand(line);
     if (command) {
       if (command.kind === 'exit') break;
+      // A command run alone on a terminal opens a picker of its first argument.
+      const picker = panel ? pickerStart(line, suggestionContext()) : undefined;
+      if (picker) startLine = picker.line;
+      if (picker?.mode === 'instead') continue;
       try {
         await runCommand(command);
       } catch (error) {
@@ -1181,13 +1278,13 @@ export async function runSession(options: SessionOptions): Promise<void> {
         console.log(c.dim('Started a new conversation. The previous one can be continued with /resume.'));
         return;
       case 'resume': {
-        const sessions = listSessions({ root: workspace.root }).filter((session) => session.id !== sessionId);
+        const sessions = resumableSessions();
         if (!command.target) {
           if (sessions.length === 0) {
             console.log(c.dim('No other saved sessions in this folder.'));
             return;
           }
-          for (const entry of formatSessionList(sessions.slice(0, RESUME_LIST_LENGTH))) console.log(terminalSafe(entry));
+          for (const entry of formatSessionList(sessions)) console.log(terminalSafe(entry));
           console.log(c.dim('Continue one with /resume <number>.'));
           return;
         }

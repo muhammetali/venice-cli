@@ -284,6 +284,7 @@ export type PermissionsCommand =
 export const PERMISSIONS_USAGE = [
   '/permissions                         show the mode and the rules',
   '/permissions mode [ask|auto-edit|plan]',
+  '/permissions add                     pick a new rule step by step',
   '/permissions allow write <pattern>   write without asking, e.g. src/**',
   '/permissions deny write <pattern>    never write there',
   '/permissions deny read <pattern>     hide from the model entirely',
@@ -294,8 +295,14 @@ export const PERMISSIONS_USAGE = [
 
 /** What `/permissions <args>` asks for. */
 export function parsePermissionsCommand(args: string | undefined): PermissionsCommand {
-  const words = (args ?? '').trim().split(/\s+/).filter(Boolean);
+  let words = (args ?? '').trim().split(/\s+/).filter(Boolean);
   if (words.length === 0) return { kind: 'list' };
+  // "add allow run git *" is the long form of "allow run git *".
+  if (words[0].toLowerCase() === 'add') {
+    words = words.slice(1);
+    const action = words[0]?.toLowerCase();
+    if (action !== 'allow' && action !== 'deny') throw new Error('Say allow or deny: /permissions add allow run git *');
+  }
   const [first, second, ...rest] = words;
   switch (first.toLowerCase()) {
     case 'mode':
