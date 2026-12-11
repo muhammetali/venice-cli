@@ -38,6 +38,16 @@ import {
   PasteStore,
 } from '../lib/paste.js';
 import { PinnedStatus } from '../lib/pinned-status.js';
+import {
+  describeResult,
+  parseShellLine,
+  runShellCommand,
+  shellNote,
+  SudoDialog,
+  TOUCH_ID_TIP,
+  touchIdForSudo,
+  usesSudo,
+} from '../lib/shell-command.js';
 import { PromptFooter, promptRule } from '../lib/prompt-footer.js';
 import { commandName, FORK_COMMAND } from '../lib/self-update.js';
 import { readForkVersion } from '../lib/fork-version.js';
@@ -562,6 +572,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
     const lines = [promptRule(columns, c.dim)];
     const items = menu.dismissed ? [] : slashSuggestions(typed, suggestionContext());
     if (items.length > 0) lines.push(...formatMenu(items, columns, paint, menu.selected));
+    else if (typed.trimStart().startsWith('!')) lines.push(cutToWidth(c.cyan('! shell command') + c.dim(' · runs in this folder; the model reads the output with your next message'), columns));
     else if (policy.mode !== 'ask') lines.push(modeHint(policy.mode, columns));
     if (settings.statusline && !pinned.active) lines.push(...statusLines(columns));
     return lines;
@@ -749,6 +760,59 @@ export async function runSession(options: SessionOptions): Promise<void> {
     if (journal.available > 0) console.log(c.dim(`  /undo again reverts the turn before (${journal.available} left).`));
   };
 
+  // `!command`: the terminal is handed to the command while it runs (so it
+  // can read the keyboard and sudo can ask), then taken back.
+  let sudoDialog: SudoDialog | undefined | null = null;
+  let touchIdTipShown = false;
+  const disposeSudoDialog = () => sudoDialog?.dispose();
+  process.on('exit', disposeSudoDialog);
+  const runShell = async (shellCommand: string) => {
+    if (sudoDialog === null) {
+      try {
+        sudoDialog = SudoDialog.create();
+      } catch {
+        sudoDialog = undefined;
+      }
+    }
+    if (usesSudo(shellCommand) && process.platform === 'darwin' && sudoDialog && !touchIdTipShown && !touchIdForSudo()) {
+      touchIdTipShown = true;
+      console.log(c.dim(TOUCH_ID_TIP));
+    }
+    const filter = terminalFilter(process.stdout);
+    let lastChunk = '';
+    // The terminal sends Ctrl+C to the command and to this process alike.
+    // The CLI's own SIGINT handler would exit, so it is set aside until the
+    // command ends: Ctrl+C stops the command, not the session.
+    const interruptHandlers = process.listeners('SIGINT');
+    process.removeAllListeners('SIGINT');
+    const ignoreInterrupt = () => {};
+    process.on('SIGINT', ignoreInterrupt);
+    if (process.stdout.isTTY) process.stdout.write(DISABLE_BRACKETED_PASTE);
+    if (process.stdin.isTTY) process.stdin.setRawMode(false);
+    process.stdin.pause();
+    try {
+      const result = await runShellCommand(shellCommand, {
+        cwd: workspace.root,
+        env: sudoDialog ? sudoDialog.env() : process.env,
+        onOutput: (chunk) => {
+          lastChunk = chunk;
+          process.stdout.write(filter(chunk));
+        },
+      });
+      // The terminal echoes ^C without a newline.
+      if ((lastChunk && !lastChunk.endsWith('\n')) || result.signal === 'SIGINT') process.stdout.write('\n');
+      const ok = result.code === 0;
+      console.log((ok ? c.dim : c.yellow)(`  (${describeResult(result)} · the model reads this with your next message)`));
+      agent.note(shellNote(shellCommand, result));
+    } finally {
+      process.off('SIGINT', ignoreInterrupt);
+      for (const handler of interruptHandlers) process.on('SIGINT', handler as NodeJS.SignalsListener);
+      if (process.stdin.isTTY) process.stdin.setRawMode(true);
+      process.stdin.resume();
+      if (process.stdout.isTTY) process.stdout.write(ENABLE_BRACKETED_PASTE);
+    }
+  };
+
   const printSettings = () => {
     const row = (label: string, value: string) => console.log(`  ${c.cyan(label.padEnd(11))} ${value}`);
     row('model', `${getDefaultModel()} ${c.dim('(default for new sessions)')}`);
@@ -857,6 +921,13 @@ export async function runSession(options: SessionOptions): Promise<void> {
       if (displayWidth(raw) + 2 < (process.stdout.columns || 80)) {
         process.stdout.write(`\x1b[3A\r\x1b[J${pinned.sequence()}`);
       }
+      continue;
+    }
+
+    const shellCommand = parseShellLine(line);
+    if (shellCommand !== undefined) {
+      if (shellCommand === '') console.log(c.dim('Write a command after !, e.g. !git status'));
+      else await runShell(shellCommand);
       continue;
     }
 
@@ -1010,6 +1081,8 @@ export async function runSession(options: SessionOptions): Promise<void> {
   if (process.stdin.isTTY) process.stdin.setRawMode(false);
   process.off('exit', disablePaste);
   disablePaste();
+  process.off('exit', disposeSudoDialog);
+  disposeSudoDialog();
   process.stdin.pause();
 }
 

@@ -54,6 +54,8 @@ function helpText(): string {
     'Type / to see the commands as you write; Tab completes the highlighted one.',
     `Effort levels: ${EFFORT_VALUES.join(', ')}.`,
     'Attach a file or image by writing @path, e.g. "summarise @report.pdf".',
+    '!command runs a shell command in the folder, e.g. "!npm test"; the model reads',
+    'its output with your next message. sudo asks for the password in a dialog.',
     'The model can list and read files in the folder. In ask mode every write is',
     'shown as a diff and needs your approval; Shift+Tab switches between ask,',
     'auto-edit and plan (read only). Ctrl+C cancels the current reply.',
