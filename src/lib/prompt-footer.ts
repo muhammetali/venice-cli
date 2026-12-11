@@ -83,12 +83,14 @@ export class PromptFooter {
 
   /**
    * Stops drawing. After a submitted line the cursor is already on the row
-   * below it, so clearing from there wipes the footer.
+   * below it, so clearing from there wipes the footer. `keep` (the bottom
+   * rule of the prompt box) is written there first, so the submitted line
+   * stays framed above the reply.
    */
-  hideAfterSubmit(): void {
+  hideAfterSubmit(keep?: string): void {
     if (!this.active) return;
     this.stop();
-    this.output.write(`${ESC}[J${this.after()}`);
+    this.output.write(`${ESC}[J${keep === undefined ? '' : `${keep}\n`}${this.after()}`);
   }
 
   /** True while the footer is drawn under an open prompt. */

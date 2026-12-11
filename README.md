@@ -165,6 +165,7 @@ Apply this change? (y)es, (n)o, (a)lways for this file y
 - **`/undo`** reverts the files the model changed in its last turn (new files are deleted); run it again for the turn before. A file that changed since is left alone and reported.
 - It works only inside the folder; `../` and symbolic links cannot leave it. `.env` files (except `.env.example`), private keys, `.credentials*`, `.git` and `node_modules` are blocked for reading, listing, writing and `@` attachments.
 - `@path` attaches a file, image, audio or video to your message (paths relative to the folder, or `~/...`).
+- Pasting never submits the prompt. A pasted line goes in as it is; several lines show as `[Pasted text #1 +12 lines]` and are sent in full when you press Enter.
 - Commands:
   - `/help`: list the commands.
   - `/new` (`/clear`): start a new conversation.

@@ -30,6 +30,13 @@ import {
   type SessionRecord,
   type SessionSettings,
 } from '../lib/session-store.js';
+import {
+  DISABLE_BRACKETED_PASTE,
+  ENABLE_BRACKETED_PASTE,
+  PasteCollector,
+  pasteInsertion,
+  PasteStore,
+} from '../lib/paste.js';
 import { PinnedStatus } from '../lib/pinned-status.js';
 import { PromptFooter, promptRule } from '../lib/prompt-footer.js';
 import { commandName, FORK_COMMAND } from '../lib/self-update.js';
@@ -399,9 +406,26 @@ export async function runSession(options: SessionOptions): Promise<void> {
   let menuActive = false;
   readline.emitKeypressEvents(process.stdin);
   if (process.stdin.isTTY) process.stdin.setRawMode(true);
+  // Bracketed paste: a pasted newline must not submit the prompt.
+  const pastes = new PasteStore();
+  const collector = new PasteCollector();
+  const disablePaste = () => {
+    if (process.stdout.isTTY) process.stdout.write(DISABLE_BRACKETED_PASTE);
+  };
+  if (process.stdout.isTTY) process.stdout.write(ENABLE_BRACKETED_PASTE);
+  process.on('exit', disablePaste);
   const onStdinKey = (text: string | undefined, key: MenuKey & { sequence?: string } | undefined) => {
     const sequence = key?.sequence ?? text;
     if (sequence === undefined) return;
+    const pasted = collector.key(key?.name, sequence);
+    if (pasted === 'taken') return;
+    if (pasted) {
+      // Several lines become a placeholder at the main prompt, expanded on submit.
+      const insert = pasteInsertion(pasted.text, menuActive ? pastes : undefined);
+      if (insert) rl.write(insert);
+      if (menuActive) footer.render();
+      return;
+    }
     if (menuActive && key?.name === 'tab' && key.shift) {
       setMode(nextPermissionMode(policy.mode));
       footer.render();
@@ -816,22 +840,22 @@ export async function runSession(options: SessionOptions): Promise<void> {
     try {
       const answer = ask(rl, c.bold('> '), undefined, () => {
         menuActive = false;
-        footer.hideAfterSubmit();
+        footer.hideAfterSubmit(promptRule((process.stdout.columns || 80) - 1, c.dim));
       });
       Object.assign(menu, newMenuState());
       menuActive = true;
       footer.show();
       raw = await answer;
-      line = raw.trim();
+      line = pastes.expand(raw).trim();
     } catch {
       menuActive = false;
       break; // Ctrl+D or closed
     }
     if (line === '') {
-      // Enter on an empty prompt: take back the prompt and the line above it,
-      // so the box stays where it is instead of stacking up.
+      // Enter on an empty prompt: take back the box (the rule above, the
+      // prompt and the rule below), so it stays put instead of stacking up.
       if (displayWidth(raw) + 2 < (process.stdout.columns || 80)) {
-        process.stdout.write(`\x1b[2A\r\x1b[J${pinned.sequence()}`);
+        process.stdout.write(`\x1b[3A\r\x1b[J${pinned.sequence()}`);
       }
       continue;
     }
@@ -984,6 +1008,8 @@ export async function runSession(options: SessionOptions): Promise<void> {
   rl.close();
   process.stdin.off('keypress', onStdinKey);
   if (process.stdin.isTTY) process.stdin.setRawMode(false);
+  process.off('exit', disablePaste);
+  disablePaste();
   process.stdin.pause();
 }
 

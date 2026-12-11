@@ -113,3 +113,15 @@ test('the footer appends the pinned bar to every write, so a clear never leaves 
   assert.equal(footer.showing, false);
   footer.dispose();
 });
+
+test('after a submit the footer can leave the bottom rule under the line', () => {
+  const { output, footer } = setup();
+  footer.show();
+  footer.hideAfterSubmit('-----');
+  assert.equal(output.written.at(-1), `${ESC}[J-----\n`);
+  assert.equal(footer.showing, false);
+  footer.hideAfterSubmit('-----');
+  assert.equal(output.written.at(-1), `${ESC}[J-----\n`, 'a second call writes nothing more');
+  assert.equal(output.written.filter((w) => w.includes('-----')).length, 1);
+  footer.dispose();
+});
