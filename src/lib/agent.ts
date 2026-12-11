@@ -96,7 +96,8 @@ export function agentSystemPrompt(root: string, commands = false): string {
     'Read a file before changing it. Use edit_file for small changes and write_file for new files or full rewrites.',
     ...(commands
       ? ['Use run_command to run shell commands yourself (git, builds, tests, scripts); do not ask the user to run a command you can run.',
-          'Prefer the file tools for reading and changing files.']
+          'Prefer the file tools for reading and changing files. run_command returns stdout and stderr together, so 2>&1 is not needed.',
+          'Run one simple command per call where you can: the user allows commands by name, and chained or redirected lines need their approval.']
       : []),
     `By default the user approves every write${commands ? ' and command' : ''}. If one is declined or refused, do not retry it; ask what they want instead.`,
     'The permission mode can change during the conversation; a [Session note] in the user message says so.',

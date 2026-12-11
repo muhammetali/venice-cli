@@ -6,10 +6,13 @@ import test from 'node:test';
 import {
   formatRule,
   loadPermissionRules,
+  commandParts,
+  isHarmlessPart,
   matchesCommand,
   matchesPattern,
   needsElevation,
   simpleCommands,
+  suggestRunRule,
   nextPermissionMode,
   normalizePattern,
   parsePermissionMode,
@@ -124,9 +127,13 @@ test('rules are saved per folder, privately, and broken entries are skipped', ()
   }
 });
 
-test('matchesCommand: * stands for anything, "git *" covers bare git, the rest is exact', () => {
+test('matchesCommand: a pattern covers the command with any arguments, * stands for anything', () => {
   assert.equal(matchesCommand('git status', 'git status'), true);
-  assert.equal(matchesCommand('git status', 'git status -s'), false);
+  assert.equal(matchesCommand('git status', 'git status -s'), true, 'more arguments');
+  assert.equal(matchesCommand('git', 'git push origin main'), true);
+  assert.equal(matchesCommand('git', 'gitk'), false, 'whole words only');
+  assert.equal(matchesCommand('git status', 'git stash'), false);
+  assert.equal(matchesCommand('bash tools/git-kaydet.sh', 'bash tools/git-kaydet.sh "P0 done"'), true);
   assert.equal(matchesCommand('git *', 'git push origin main'), true);
   assert.equal(matchesCommand('git *', 'git'), true);
   assert.equal(matchesCommand('git *', 'gitk'), false);
@@ -140,10 +147,47 @@ test('simpleCommands splits at operators outside quotes and gives up on what a r
   assert.deepEqual(simpleCommands("ls | wc -l; echo 'x | y'"), ['ls', 'wc -l', "echo 'x | y'"]);
   assert.deepEqual(simpleCommands('npm run dev &'), ['npm run dev']);
   assert.deepEqual(simpleCommands('a || b\nc'), ['a', 'b', 'c']);
-  for (const line of ['echo $(rm -rf ~)', 'echo `id`', 'echo "$(id)"', 'ls > out', 'cat < in', '(cd x; ls)', 'echo "open', 'a && && b', '{ ls; }', 'echo ${HOME}']) {
+  for (const line of ['echo $(rm -rf ~)', 'echo `id`', 'echo "$(id)"', 'ls > out', 'ls >> out', 'ls 2> err.log', 'ls &> out', 'cat < in', '(cd x; ls)', 'echo "open', 'a && && b', '{ ls; }', 'echo ${HOME}', 'ls >/dev/nullx']) {
     assert.equal(simpleCommands(line), undefined, line);
   }
   assert.deepEqual(simpleCommands("echo '$(not run)'"), ["echo '$(not run)'"], 'single quotes keep it literal');
+});
+
+test('harmless redirections are left out of the parts, and pipes are marked', () => {
+  assert.deepEqual(simpleCommands('git status 2>&1 | head -40'), ['git status', 'head -40']);
+  assert.deepEqual(simpleCommands('make >/dev/null 2>&1; ls 2>> /dev/null; x &>/dev/null; y >&2'), ['make', 'ls', 'x', 'y']);
+  assert.deepEqual(simpleCommands('echo "a > b" 2>&1'), ['echo "a > b"'], 'quoted > is text');
+  assert.deepEqual(commandParts('git log | grep fix || echo none'), [
+    { text: 'git log', piped: false }, { text: 'grep fix', piped: true }, { text: 'echo none', piped: false },
+  ]);
+});
+
+test('printers and piped filters without file names need no rule; anything with $ does', () => {
+  const part = (text: string, piped = false) => isHarmlessPart({ text, piped });
+  assert.equal(part('echo "---"'), true);
+  assert.equal(part('pwd'), true);
+  assert.equal(part('echo $VENICE_API_KEY'), false, 'could print a secret');
+  assert.equal(part('head -40', true), true);
+  assert.equal(part('head -n 40', true), true);
+  assert.equal(part('grep -i fix', true), true);
+  assert.equal(part('head -40'), false, 'not piped: it would read a file or wait');
+  assert.equal(part('head .env', true), false, 'names a file');
+  assert.equal(part('grep x .env', true), false);
+  assert.equal(part('grep -f .env', true), false);
+  assert.equal(part('cat .env', true), false);
+});
+
+test('suggestRunRule offers a narrow rule, or none when nothing narrow fits', () => {
+  assert.equal(suggestRunRule('git status --short'), 'git status');
+  assert.equal(suggestRunRule('git log --oneline -5'), 'git log');
+  assert.equal(suggestRunRule('ls -la'), 'ls');
+  assert.equal(suggestRunRule('npm run build -- --watch'), 'npm run build');
+  assert.equal(suggestRunRule('bash tools/git-kaydet.sh "P0 done"'), 'bash tools/git-kaydet.sh');
+  assert.equal(suggestRunRule('bash -c "rm -rf x"'), undefined, 'an inline script');
+  assert.equal(suggestRunRule('node'), undefined);
+  assert.equal(suggestRunRule('FOO=1 make'), undefined);
+  assert.equal(suggestRunRule('echo $HOME'), undefined);
+  assert.equal(suggestRunRule('sudo ls'), undefined);
 });
 
 test('needsElevation spots sudo, doas, su and pkexec as commands', () => {
@@ -160,11 +204,15 @@ test('decideCommand: deny rules, plan, sudo, session answers, then allow rules f
     { action: 'deny', target: 'run', pattern: 'git push *' },
   ]);
   assert.deepEqual(policy.decideCommand('git  status'), { decision: 'allow', reason: 'rule "allow run git *"' });
+  assert.deepEqual(policy.decideCommand('git status 2>&1 | head -40'), { decision: 'allow', reason: 'rule "allow run git *", harmless output commands' });
   assert.deepEqual(policy.decideCommand('git add -A && npm test'), { decision: 'allow', reason: 'rule "allow run git *", rule "allow run npm test"' });
-  assert.equal(policy.decideCommand('git status && rm -rf build').decision, 'ask', 'every part must be allowed');
-  assert.equal(policy.decideCommand('git log > out.txt').decision, 'ask', 'a redirection is never allowed by a rule');
+  assert.deepEqual(policy.decideCommand('git status && rm -rf build'), {
+    decision: 'ask', reason: 'no run rule covers "rm -rf build"', suggest: ['rm'],
+  }, 'every part must be allowed');
+  assert.match(String((policy.decideCommand('git log > out.txt') as { reason: string }).reason), /cannot judge/, 'a redirection to a file is never allowed by a rule');
   assert.equal(policy.decideCommand('git status && git push origin main').decision, 'deny', 'a denied part denies the line');
-  assert.equal(policy.decideCommand('sudo git status').decision, 'ask', 'sudo always asks');
+  assert.deepEqual(policy.decideCommand('sudo git status'), { decision: 'ask', reason: 'sudo always asks' });
+  assert.deepEqual(policy.decideCommand('echo done'), { decision: 'allow', reason: 'harmless output commands' });
   assert.equal(policy.decideCommand('ls').decision, 'ask');
   policy.commandsThisSession.add('ls');
   assert.equal(policy.decideCommand(' ls ').decision, 'allow');
@@ -178,6 +226,7 @@ test('run rules parse, keep their spaces collapsed and are saved with the others
   assert.deepEqual(parsePermissionsCommand('allow run git   status'), { kind: 'add', rule: { action: 'allow', target: 'run', pattern: 'git status' } });
   assert.deepEqual(parsePermissionsCommand('deny run ../x'), { kind: 'add', rule: { action: 'deny', target: 'run', pattern: '../x' } }, 'commands are not paths');
   assert.throws(() => parsePermissionsCommand('allow run'), /command pattern/);
+  assert.throws(() => parsePermissionsCommand('add allow write run git'), /Give one target: \/permissions allow run git/);
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'venice-perms-run-'));
   try {
     savePermissionRules('/w', [{ action: 'allow', target: 'run', pattern: 'npm run *' }], base);
@@ -185,4 +234,13 @@ test('run rules parse, keep their spaces collapsed and are saved with the others
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
+});
+
+test('the line from the bug report runs with a plain "allow run git" rule', () => {
+  const policy = new PermissionPolicy('ask', [{ action: 'allow', target: 'run', pattern: 'git' }]);
+  const line = 'git rev-parse --is-inside-work-tree 2>&1; echo "---"; git remote -v 2>&1; echo "---"; git status --short 2>&1 | head -40; echo "---"; git log --oneline -5 2>&1';
+  assert.deepEqual(policy.decideCommand(line), { decision: 'allow', reason: 'rule "allow run git", harmless output commands' });
+  assert.deepEqual(policy.decideCommand('bash tools/git-kaydet.sh "P0 tamam: sokum"'), {
+    decision: 'ask', reason: 'no run rule covers "bash tools/git-kaydet.sh "P0 tamam: sokum""', suggest: ['bash tools/git-kaydet.sh'],
+  });
 });

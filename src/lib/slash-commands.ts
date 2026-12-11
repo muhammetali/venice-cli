@@ -116,7 +116,7 @@ const RULE_TARGETS: Record<'allow' | 'deny', Choice[]> = {
 const RULE_PATTERN_HINTS: Record<string, string> = {
   read: 'Type a path pattern to hide, e.g. docs/private or *.secret',
   write: 'Type a path pattern, e.g. src/** or *.md',
-  run: 'Type a command; * stands for anything, e.g. git * or npm test',
+  run: 'Type a command; it covers the same command with any arguments, e.g. git or npm test',
 };
 
 function permissionChoices(words: readonly string[], context: SuggestionContext): ArgumentStep {

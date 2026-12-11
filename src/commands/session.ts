@@ -99,6 +99,7 @@ import {
   PERMISSIONS_USAGE,
   savePermissionRules,
   type PermissionMode,
+  type PermissionRule,
 } from '../lib/permissions.js';
 import { REASONING_EFFORTS, type ReasoningEffort } from '../lib/structured-output.js';
 import { describeUndo, UndoJournal } from '../lib/undo.js';
@@ -1031,9 +1032,22 @@ export async function runSession(options: SessionOptions): Promise<void> {
       return `ERROR: the command was not run: ${verdict.reason}. Do not retry it.`;
     }
     if (verdict.decision === 'ask') {
-      const answer = (await question('Run this command? (y)es, (n)o, (a)lways this command in this session ', signal)).trim().toLowerCase();
+      if (verdict.reason) console.log(c.dim(`  asks because ${terminalSafe(verdict.reason)}`));
+      const suggested = verdict.suggest ?? [];
+      if (suggested.length > 0) {
+        console.log(c.dim(`  r also saves for this folder: ${suggested.map((rule) => `allow run ${terminalSafe(rule)}`).join(' · ')}`));
+      }
+      const choices = `(y)es, (n)o, (a)lways this command in this session${suggested.length > 0 ? ', (r)ule' : ''} `;
+      const answer = (await question(`Run this command? ${choices}`, signal)).trim().toLowerCase();
       if (answer === 'a' || answer === 'always') policy.commandsThisSession.add(line);
-      else if (answer !== 'y' && answer !== 'yes') {
+      else if ((answer === 'r' || answer === 'rule') && suggested.length > 0) {
+        const added = suggested
+          .map((pattern): PermissionRule => ({ action: 'allow', target: 'run', pattern }))
+          .filter((rule) => !policy.rules.some((existing) => formatRule(existing) === formatRule(rule)));
+        savePermissionRules(workspace.root, [...policy.rules, ...added]);
+        policy.rules.push(...added);
+        console.log(c.green(`  saved: ${added.map((rule) => terminalSafe(formatRule(rule))).join(' · ') || 'already there'}`));
+      } else if (answer !== 'y' && answer !== 'yes') {
         console.log(c.red('  declined'));
         return 'ERROR: the user declined to run this command. Do not retry it; ask what they want instead.';
       }

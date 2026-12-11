@@ -248,7 +248,7 @@ test('/permissions add walks through action, target and pattern; remove offers t
     '/permissions add deny read ', '/permissions add deny write ', '/permissions add deny run ',
   ]);
   assert.deepEqual(slashSuggestions('/permissions add allow run ', rich), [], 'the pattern is typed');
-  assert.equal(argumentHint('/permissions add allow run ', rich), 'Type a command; * stands for anything, e.g. git * or npm test');
+  assert.equal(argumentHint('/permissions add allow run ', rich), 'Type a command; it covers the same command with any arguments, e.g. git or npm test');
   assert.equal(argumentHint('/permissions allow write ', rich), 'Type a path pattern, e.g. src/** or *.md', 'the short form too');
   assert.equal(argumentHint('/permissions add allow read ', rich), undefined, 'there are no allow read rules');
   assert.deepEqual(argumentStep('/permissions add allow run git ', rich), { kind: 'none' });
