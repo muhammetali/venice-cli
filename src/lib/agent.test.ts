@@ -3,7 +3,15 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import test from 'node:test';
-import { Agent, AgentCancelledError, MAX_TOOL_ROUNDS, type ChatStream } from './agent.js';
+import {
+  Agent,
+  AgentCancelledError,
+  COMPACT_SUMMARY_PREFIX,
+  compactTranscript,
+  estimateTokens,
+  MAX_TOOL_ROUNDS,
+  type ChatStream,
+} from './agent.js';
 import { Workspace } from './workspace.js';
 import type { Message } from '../types/index.js';
 
@@ -150,4 +158,116 @@ test('reset keeps only the system prompt', async () => {
   agent.reset();
   assert.equal(agent.history.length, 1);
   assert.match(String(agent.history[0].content), new RegExp(`folder ${workspace.root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+});
+
+test('the effort and the header hook go with every request', async () => {
+  let options: Parameters<ChatStream>[1];
+  const stream = (async function* (_messages: Message[], opts: Parameters<ChatStream>[1]) {
+    options = opts;
+    yield* textChunks('ok');
+  }) as unknown as ChatStream;
+  const onResponseHeaders = () => {};
+  const agent = new Agent(workspace, 'm', { confirm: async () => true, onResponseHeaders }, stream);
+  await agent.send('hi');
+  assert.equal(options!.reasoning_effort, undefined);
+  assert.equal(options!.onHeaders, onResponseHeaders);
+  agent.effort = 'high';
+  await agent.send('again');
+  assert.equal(options!.reasoning_effort, 'high');
+});
+
+test('contextTokens is an estimate until the API reports usage, then the reported size', async () => {
+  const agent = new Agent(workspace, 'm', { confirm: async () => true }, scripted([[
+    { content: 'hello', done: false },
+    { usage: { prompt_tokens: 1200, completion_tokens: 30, total_tokens: 1230 }, done: false },
+    { done: true },
+  ]]));
+  const estimate = agent.contextTokens;
+  assert.ok(estimate > 0 && estimate < 1000);
+  await agent.send('hi');
+  assert.equal(agent.contextTokens, 1230);
+  agent.reset();
+  assert.equal(agent.contextTokens, estimate);
+});
+
+test('load continues a saved conversation with its token totals', async () => {
+  const sent: Message[][] = [];
+  const agent = new Agent(workspace, 'm', { confirm: async () => true }, scripted([textChunks('yes')], sent));
+  agent.load([
+    { role: 'system', content: 'an old system prompt is dropped' },
+    { role: 'user', content: 'earlier question' },
+    { role: 'assistant', content: 'earlier answer' },
+  ], { prompt_tokens: 50, completion_tokens: 5 });
+  assert.deepEqual(agent.usage, { prompt_tokens: 50, completion_tokens: 5 });
+  assert.deepEqual(agent.conversation.map((m) => m.content), ['earlier question', 'earlier answer']);
+  await agent.send('and now?');
+  assert.deepEqual(sent[0].map((m) => m.role), ['system', 'user', 'assistant', 'user']);
+  assert.match(String(sent[0][0].content), /through the Venice CLI/);
+});
+
+test('compact replaces the conversation with the summary, sending a transcript without tools', async () => {
+  const requests: { messages: Message[]; options: Parameters<ChatStream>[1] }[] = [];
+  const replies = [
+    toolCallChunks('c1', 'read_file', { path: 'note.txt' }),
+    textChunks('It is a note.'),
+    textChunks('The user asked about note.txt; ', 'it is a note.'),
+  ];
+  const streamed: string[] = [];
+  const stream = (async function* (messages: Message[], options: Parameters<ChatStream>[1]) {
+    requests.push({ messages: messages.map((m) => ({ ...m })), options });
+    yield* replies.shift()!;
+  }) as unknown as ChatStream;
+  const agent = new Agent(workspace, 'm', { confirm: async () => true, onText: (t) => streamed.push(t) }, stream);
+  agent.effort = 'low';
+  await agent.send('what is in note.txt?');
+  streamed.length = 0;
+
+  const summary = await agent.compact(undefined, 'the file contents');
+  assert.equal(summary, 'The user asked about note.txt; it is a note.');
+  assert.deepEqual(streamed, [], 'the summary is not streamed as a reply');
+
+  const request = requests[2];
+  assert.equal(request.options?.tools, undefined);
+  assert.equal(request.options?.reasoning_effort, 'low');
+  assert.deepEqual(request.messages.map((m) => m.role), ['system', 'user']);
+  const transcript = String(request.messages[1].content);
+  assert.match(transcript, /User: what is in note\.txt\?/);
+  assert.match(transcript, /Assistant called read_file/);
+  assert.match(transcript, /Tool result: /);
+  assert.match(transcript, /Focus the summary on: the file contents/);
+
+  assert.deepEqual(agent.history.map((m) => m.role), ['system', 'user', 'assistant']);
+  assert.match(String(agent.history[1].content), new RegExp(`^${COMPACT_SUMMARY_PREFIX}`));
+  assert.match(String(agent.history[1].content), /it is a note\./);
+});
+
+test('a cancelled or empty compact keeps the conversation', async () => {
+  const agent = new Agent(workspace, 'm', { confirm: async () => true }, scripted([textChunks('answer'), textChunks('   ')]));
+  await agent.send('question');
+  const before = agent.conversation;
+  await assert.rejects(agent.compact(), /empty summary/);
+  assert.deepEqual(agent.conversation, before);
+
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(agent.compact(controller.signal), AgentCancelledError);
+  assert.deepEqual(agent.conversation, before);
+});
+
+test('compact needs a conversation', async () => {
+  const agent = new Agent(workspace, 'm', { confirm: async () => true }, scripted([]));
+  await assert.rejects(agent.compact(), /no conversation to compact/);
+});
+
+test('compactTranscript shortens long tool results', () => {
+  const transcript = compactTranscript([
+    { role: 'system', content: 'hidden' },
+    { role: 'tool', tool_call_id: 'c', content: 'x'.repeat(5000) },
+  ]);
+  assert.doesNotMatch(transcript, /hidden/);
+  assert.match(transcript, /\[\.\.\. 3000 more characters\]/);
+});
+
+test('estimateTokens counts about four characters a token', () => {
+  assert.equal(estimateTokens([{ role: 'user', content: 'x'.repeat(400) }]), 100);
 });

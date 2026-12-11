@@ -220,6 +220,7 @@ export interface ModelCapabilities {
   supportsResponseSchema?: boolean;
   supportsReasoning?: boolean;
   supportsReasoningEffort?: boolean;
+  supportsFunctionCalling?: boolean;
   supportsXSearch?: boolean;
   supportsVision?: boolean;
   supportsMultipleImages?: boolean;
@@ -234,6 +235,7 @@ export interface Model {
   type?: string;
   model_spec?: {
     description?: string;
+    availableContextTokens?: number;
     capabilities?: ModelCapabilities;
     voices?: string[];
     default_voice?: string;

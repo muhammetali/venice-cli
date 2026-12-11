@@ -10,16 +10,43 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { Command } from 'commander';
-import { Agent, AgentCancelledError } from '../lib/agent.js';
+import type { ApiKeyRateLimits } from '../lib/account-api.js';
+import { Agent, AgentCancelledError, COMPACT_ACKNOWLEDGEMENT, COMPACT_SUMMARY_PREFIX } from '../lib/agent.js';
+import { listModels } from '../lib/api.js';
 import { buildUserMessageContent, type ChatAttachments } from '../lib/chat-attachments.js';
-import { getDefaultModel, requireApiKey } from '../lib/config.js';
+import { getDefaultModel, requireApiKey, setConfigValue } from '../lib/config.js';
 import type { DiffLine } from '../lib/diff.js';
 import { getChalk, terminalFilter, terminalSafe } from '../lib/output.js';
 import { promptUnavailableReason } from '../lib/prompt.js';
+import {
+  findSession,
+  listSessions,
+  loadSession,
+  loadSessionSettings,
+  newSessionId,
+  saveSession,
+  saveSessionSettings,
+  sessionTitle,
+  type SessionRecord,
+  type SessionSettings,
+} from '../lib/session-store.js';
+import {
+  apiKeyHint,
+  balancesOf,
+  contextPercent,
+  fetchAccountLimits,
+  formatStatusLine,
+  formatTokens,
+  limitsForModel,
+  parseRateLimitHeaders,
+  type RateLimitSnapshot,
+} from '../lib/status-line.js';
+import { REASONING_EFFORTS, type ReasoningEffort } from '../lib/structured-output.js';
 import { isDeniedName, Workspace, type WorkspaceToolEvent } from '../lib/workspace.js';
-import type { MessageContent } from '../types/index.js';
+import type { MessageContent, Model } from '../types/index.js';
 
 const MAX_DIFF_LINES = 80;
+const SESSION_FLAGS = new Set(['-c', '--continue', '-r', '--resume', '-d', '--dir', '-m', '--model']);
 const EXIT_CONFIRM_WINDOW_MS = 2000;
 
 const TOOL_LABELS: Record<string, string> = {
@@ -35,12 +62,20 @@ const ATTACHMENT_KINDS: Record<string, keyof ChatAttachments> = {
   '.mp4': 'videos', '.mov': 'videos', '.webm': 'videos', '.mkv': 'videos',
 };
 
+const RESUME_LIST_LENGTH = 10;
+const MODEL_LIST_LENGTH = 30;
+
 export const SESSION_HELP = `Commands:
-  /help              Show this help
-  /new               Start a new conversation (alias /clear)
-  /model [id]        Show or change the model for this session
-  /usage             Tokens used in this session
-  /exit              Quit (alias /quit, or Ctrl+D)
+  /help                  Show this help
+  /new                   Start a new conversation (alias /clear)
+  /resume [n|id]         List this folder's saved sessions, or continue one
+  /compact [focus]       Replace the conversation with a summary to free context
+  /model [id]            Show the models, or change the model for this session
+  /effort [level]        Show or set the reasoning effort (${REASONING_EFFORTS.join('|')}|default)
+  /status                Model, context, API key, balance and rate limits
+  /settings [key value]  Show or change saved settings (model, effort, statusline, autosave)
+  /usage                 Tokens used in this session
+  /exit                  Quit (alias /quit, or Ctrl+D)
 
 Attach a file or image by writing @path, e.g. "summarise @report.pdf".
 The model can list and read files in the folder; every write is shown as a
@@ -51,6 +86,11 @@ export type SlashCommand =
   | { kind: 'new' }
   | { kind: 'model'; id?: string }
   | { kind: 'usage' }
+  | { kind: 'resume'; target?: string }
+  | { kind: 'compact'; focus?: string }
+  | { kind: 'effort'; level?: string }
+  | { kind: 'status' }
+  | { kind: 'settings'; key?: string; value?: string }
   | { kind: 'exit' }
   | { kind: 'unknown'; name: string };
 
@@ -59,6 +99,7 @@ export function parseSlashCommand(line: string): SlashCommand | undefined {
   const trimmed = line.trim();
   if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return undefined;
   const [name = '', ...rest] = trimmed.slice(1).split(/\s+/);
+  const remainder = rest.join(' ').trim() || undefined;
   switch (name.toLowerCase()) {
     case 'help':
     case '?':
@@ -70,6 +111,18 @@ export function parseSlashCommand(line: string): SlashCommand | undefined {
       return { kind: 'model', id: rest[0] };
     case 'usage':
       return { kind: 'usage' };
+    case 'resume':
+    case 'continue':
+      return { kind: 'resume', target: rest[0] };
+    case 'compact':
+      return { kind: 'compact', focus: remainder };
+    case 'effort':
+      return { kind: 'effort', level: rest[0]?.toLowerCase() };
+    case 'status':
+      return { kind: 'status' };
+    case 'settings':
+    case 'config':
+      return { kind: 'settings', key: rest[0]?.toLowerCase(), value: rest.slice(1).join(' ').trim() || undefined };
     case 'exit':
     case 'quit':
       return { kind: 'exit' };
@@ -112,6 +165,80 @@ function attachmentCount(attachments: ChatAttachments): number {
   return attachments.images.length + attachments.files.length + attachments.audio.length + attachments.videos.length;
 }
 
+/** `level` as a reasoning effort; "default" (or "off") leaves it to the model. */
+export function parseEffort(level: string): ReasoningEffort | undefined {
+  const value = level.trim().toLowerCase();
+  if (value === 'default' || value === 'off' || value === 'auto') return undefined;
+  if (REASONING_EFFORTS.includes(value as ReasoningEffort)) return value as ReasoningEffort;
+  throw new Error(`Unknown effort "${level}". Use one of: ${REASONING_EFFORTS.join(', ')}, default`);
+}
+
+function parseSwitch(value: string, key: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  if (['on', 'true', 'yes', '1'].includes(normalized)) return true;
+  if (['off', 'false', 'no', '0'].includes(normalized)) return false;
+  throw new Error(`Use on or off for ${key}.`);
+}
+
+export const SETTING_KEYS = ['model', 'effort', 'statusline', 'autosave'] as const;
+
+export type SettingChange =
+  | { key: 'model'; value: string }
+  | { key: 'effort'; value: ReasoningEffort | undefined }
+  | { key: 'statusline' | 'autosave'; value: boolean };
+
+/** The change `/settings <key> <value>` asks for. */
+export function parseSettingChange(key: string, value: string | undefined): SettingChange {
+  if (!(SETTING_KEYS as readonly string[]).includes(key)) {
+    throw new Error(`Unknown setting "${key}". Settings: ${SETTING_KEYS.join(', ')}`);
+  }
+  if (value === undefined || value.trim() === '') throw new Error(`Give a value: /settings ${key} <value>`);
+  switch (key) {
+    case 'model':
+      return { key, value: value.trim() };
+    case 'effort':
+      return { key, value: parseEffort(value) };
+    default:
+      return { key: key as 'statusline' | 'autosave', value: parseSwitch(value, key) };
+  }
+}
+
+/** "just now", "5m ago", "3h ago", "2d ago", or the date for anything older than a week. */
+export function relativeTime(iso: string, now = Date.now()): string {
+  const time = Date.parse(iso);
+  if (!Number.isFinite(time)) return 'unknown time';
+  const minutes = Math.floor((now - time) / 60_000);
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d ago`;
+  return iso.slice(0, 10);
+}
+
+/** The numbered list /resume prints. */
+export function formatSessionList(sessions: readonly SessionRecord[], now = Date.now()): string[] {
+  return sessions.map((session, index) => {
+    const count = session.messages.filter((message) => message.role === 'user').length;
+    const plural = count === 1 ? 'message' : 'messages';
+    return `${String(index + 1).padStart(2)}. ${session.title}  (${relativeTime(session.updatedAt, now)}, ${count} ${plural}, ${session.id.slice(0, 8)})`;
+  });
+}
+
+/** The last reply of a resumed conversation (or its summary, after /compact), shortened to a few lines. */
+export function lastReplyPreview(session: SessionRecord, maxLines = 4): string | undefined {
+  const last = [...session.messages].reverse().find((message) => message.role === 'assistant' && String(message.content).trim());
+  if (!last) return undefined;
+  let text = String(last.content).trim();
+  if (text === COMPACT_ACKNOWLEDGEMENT) {
+    const summary = session.messages.find((message) => String(message.content).startsWith(COMPACT_SUMMARY_PREFIX));
+    if (summary) text = String(summary.content).trim();
+  }
+  const lines = text.split('\n');
+  return lines.length > maxLines ? `${lines.slice(0, maxLines).join('\n')}\n...` : lines.join('\n');
+}
+
 function ask(rl: readline.Interface, prompt: string, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
     const onClose = () => reject(new Error('Input ended'));
@@ -148,13 +275,44 @@ function printDiff(diff: DiffLine[]): void {
   if (diff.length > MAX_DIFF_LINES) console.log(c.dim(`  ... ${diff.length - MAX_DIFF_LINES} more diff lines`));
 }
 
-export async function runSession(options: { dir?: string; model?: string }): Promise<void> {
+export interface SessionOptions {
+  dir?: string;
+  model?: string;
+  /** Continue the most recent saved session of the folder. */
+  continue?: boolean;
+  /** Continue the saved session with this id (or start of an id). */
+  resume?: string;
+}
+
+function modelContext(model: Model | undefined): number | undefined {
+  const value = model?.model_spec?.availableContextTokens;
+  return typeof value === 'number' && value > 0 ? value : undefined;
+}
+
+function supportsEffort(model: Model | undefined): boolean {
+  return model?.model_spec?.capabilities?.supportsReasoningEffort === true;
+}
+
+export async function runSession(options: SessionOptions): Promise<void> {
   const unavailable = promptUnavailableReason();
   if (unavailable) throw new Error(`The interactive session needs a terminal, but ${unavailable}.`);
-  requireApiKey();
+  const apiKey = requireApiKey();
 
   const c = getChalk();
-  const workspace = Workspace.open(options.dir ?? process.cwd());
+  const settings: SessionSettings = loadSessionSettings();
+
+  let resumed: SessionRecord | undefined;
+  if (options.resume) {
+    resumed = loadSession(options.resume) ?? findSession(listSessions(), options.resume);
+    if (!resumed) throw new Error(`No saved session "${options.resume}". Open a session and type /resume to list them.`);
+  }
+  const workspace = Workspace.open(options.dir ?? resumed?.root ?? process.cwd());
+  let continueNote: string | undefined;
+  if (options.continue && !resumed) {
+    resumed = listSessions({ root: workspace.root })[0];
+    if (!resumed) continueNote = 'No saved session in this folder yet; starting a new one.';
+  }
+
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true, historySize: 200 });
 
   let current: AbortController | undefined;
@@ -162,7 +320,21 @@ export async function runSession(options: { dir?: string; model?: string }): Pro
   let writing = false;
   const out = { filter: terminalFilter(process.stdout) };
 
-  const agent = new Agent(workspace, options.model ?? getDefaultModel(), {
+  let limits: RateLimitSnapshot = {};
+  let catalog: Model[] | undefined;
+  const keyHint = apiKeyHint(apiKey);
+  const keySource = process.env.VENICE_API_KEY ? 'the VENICE_API_KEY environment variable' : '~/.venice/config.json';
+
+  // Fetched behind the prompt; the status line fills in when they arrive.
+  const catalogReady = listModels({ showSpinner: false, type: 'text' })
+    .then((models) => { catalog = models; })
+    .catch(() => {});
+  void fetchAccountLimits()
+    .then((account) => { limits = { ...balancesOf(account), ...limits }; })
+    .catch(() => {});
+  const modelInfo = (id: string) => catalog?.find((model) => model.id === id);
+
+  const agent = new Agent(workspace, options.model ?? resumed?.model ?? getDefaultModel(), {
     onText: (chunk) => {
       if (!writing) {
         readline.clearLine(process.stdout, 0);
@@ -184,6 +356,9 @@ export async function runSession(options: { dir?: string; model?: string }): Pro
       writing = false;
       console.log(c.dim(`  ${TOOL_LABELS[event.tool] ?? event.tool} ${terminalSafe(event.path)}`));
     },
+    onResponseHeaders: (headers) => {
+      limits = { ...limits, ...parseRateLimitHeaders(headers) };
+    },
     confirm: async ({ path: file, isNew, diff }) => {
       console.log(c.bold(`\n${isNew ? 'New file' : 'Change'}: ${terminalSafe(file)}`));
       printDiff(diff);
@@ -193,6 +368,167 @@ export async function runSession(options: { dir?: string; model?: string }): Pro
       return approved;
     },
   });
+  agent.effort = resumed ? resumed.effort : settings.effort;
+
+  let sessionId = resumed?.id ?? newSessionId();
+  let createdAt = resumed?.createdAt ?? new Date().toISOString();
+  let title = resumed?.title;
+  let saveWarned = false;
+  if (resumed) agent.load(resumed.messages, resumed.usage);
+
+  const save = () => {
+    if (!settings.autosave || agent.conversation.length === 0) return;
+    title ??= sessionTitle(agent.conversation);
+    try {
+      saveSession({
+        id: sessionId,
+        root: workspace.root,
+        model: agent.model,
+        ...(agent.effort ? { effort: agent.effort } : {}),
+        title,
+        createdAt,
+        updatedAt: new Date().toISOString(),
+        messages: agent.conversation,
+        usage: { ...agent.usage },
+      });
+    } catch (error) {
+      if (!saveWarned) {
+        saveWarned = true;
+        console.log(c.yellow(`  Could not save the session: ${terminalSafe(error instanceof Error ? error.message : String(error))}`));
+      }
+    }
+  };
+
+  const open = (record: SessionRecord) => {
+    agent.load(record.messages, record.usage);
+    agent.model = record.model;
+    agent.effort = record.effort;
+    sessionId = record.id;
+    createdAt = record.createdAt;
+    title = record.title;
+    const preview = lastReplyPreview(record);
+    const count = record.messages.filter((message) => message.role === 'user').length;
+    console.log(c.dim(`Resumed "${terminalSafe(record.title)}" (${count} ${count === 1 ? 'message' : 'messages'}, model ${record.model}).`));
+    if (preview) console.log(c.dim(`${terminalSafe(preview).replace(/^/gm, '  ')}`));
+  };
+
+  /** Switches the session's model; false (with the reason printed) when it cannot. */
+  const switchModel = async (id: string): Promise<boolean> => {
+    await catalogReady;
+    const info = modelInfo(id);
+    if (catalog && catalog.length > 0 && !info) {
+      console.log(c.yellow(`Unknown model "${terminalSafe(id)}". Type /model to list the models.`));
+      return false;
+    }
+    agent.model = id;
+    if (info?.model_spec?.capabilities?.supportsFunctionCalling === false) {
+      console.log(c.yellow(`  ${id} does not support tools: it cannot list, read or change files.`));
+    }
+    if (agent.effort && info && !supportsEffort(info)) {
+      agent.effort = undefined;
+      console.log(c.dim(`  ${id} does not support reasoning effort; effort is back to default.`));
+    }
+    return true;
+  };
+
+  const printStatus = async () => {
+    await catalogReady;
+    const info = modelInfo(agent.model);
+    const contextLimit = modelContext(info);
+    const percent = contextPercent(agent.contextTokens, contextLimit);
+    const row = (label: string, value: string) => console.log(`  ${c.dim(label.padEnd(10))} ${value}`);
+    row('Folder', terminalSafe(workspace.root));
+    row('Session', `${sessionId.slice(0, 8)}${settings.autosave ? '' : c.dim(' (autosave off)')}`);
+    row('Model', agent.model);
+    row('Context', contextLimit
+      ? `${formatTokens(agent.contextTokens)} / ${formatTokens(contextLimit)} tokens (${percent}%)`
+      : `${formatTokens(agent.contextTokens)} tokens`);
+    row('Effort', `${agent.effort ?? 'default'}${info && !supportsEffort(info) ? c.dim(' (not supported by this model)') : ''}`);
+    row('API key', `${keyHint ?? '(none)'} ${c.dim(`from ${keySource}`)}`);
+    row('Tokens', `${agent.usage.prompt_tokens} in, ${agent.usage.completion_tokens} out this session`);
+    let account: ApiKeyRateLimits | undefined;
+    try {
+      account = await fetchAccountLimits();
+    } catch (error) {
+      row('Account', c.yellow(`could not fetch (${terminalSafe(error instanceof Error ? error.message : String(error))})`));
+    }
+    if (account) {
+      limits = { ...limits, ...balancesOf(account) };
+      row('Tier', account.apiTier?.id ?? 'unknown');
+      const balances = [
+        limits.balanceDiem !== undefined ? `${limits.balanceDiem.toFixed(2)} DIEM` : undefined,
+        limits.balanceUsd !== undefined ? `$${limits.balanceUsd.toFixed(2)}` : undefined,
+      ].filter(Boolean).join(', ');
+      row('Balance', balances || 'none');
+      const modelLimits = limitsForModel(account.rateLimits, agent.model);
+      if (modelLimits.length > 0) row('Limits', modelLimits.join(', '));
+      if (account.nextEpochBegins) row('Resets', `${account.nextEpochBegins} (next epoch)`);
+      if (account.keyExpiration) row('Key ends', account.keyExpiration);
+    }
+    if (limits.remainingRequests !== undefined && limits.limitRequests !== undefined) {
+      row('Requests', `${limits.remainingRequests} of ${limits.limitRequests} left in this window`);
+    }
+    if (limits.remainingTokens !== undefined && limits.limitTokens !== undefined) {
+      row('Rate', `${formatTokens(limits.remainingTokens)} of ${formatTokens(limits.limitTokens)} tokens left in this window`);
+    }
+  };
+
+  const printModels = async () => {
+    const info = modelInfo(agent.model);
+    console.log(`Model: ${agent.model}${modelContext(info) ? c.dim(` (context ${formatTokens(modelContext(info)!)})`) : ''}`);
+    await catalogReady;
+    if (!catalog || catalog.length === 0) {
+      console.log(c.dim('The model list is not available. Change the model with /model <id>.'));
+      return;
+    }
+    const usable = catalog.filter((model) => model.model_spec?.capabilities?.supportsFunctionCalling !== false);
+    for (const model of usable.slice(0, MODEL_LIST_LENGTH)) {
+      const notes = [
+        modelContext(model) ? `ctx ${formatTokens(modelContext(model)!)}` : undefined,
+        supportsEffort(model) ? 'effort' : undefined,
+        model.model_spec?.capabilities?.supportsVision ? 'vision' : undefined,
+      ].filter(Boolean).join(', ');
+      const marker = model.id === agent.model ? c.cyan('*') : ' ';
+      console.log(`${marker} ${model.id}${notes ? c.dim(`  ${notes}`) : ''}`);
+    }
+    if (usable.length > MODEL_LIST_LENGTH) console.log(c.dim(`  ... ${usable.length - MODEL_LIST_LENGTH} more`));
+    console.log(c.dim('Change it with /model <id>. Models without tool support are not listed.'));
+  };
+
+  const printSettings = () => {
+    const row = (label: string, value: string) => console.log(`  ${c.cyan(label.padEnd(11))} ${value}`);
+    row('model', `${getDefaultModel()} ${c.dim('(default for new sessions)')}`);
+    row('effort', settings.effort ?? 'default');
+    row('statusline', settings.statusline ? 'on' : 'off');
+    row('autosave', settings.autosave ? 'on' : 'off');
+    console.log(c.dim('Change one with /settings <key> <value>, e.g. /settings effort high'));
+  };
+
+  const changeSetting = async (key: string, value: string | undefined) => {
+    const change = parseSettingChange(key, value);
+    switch (change.key) {
+      case 'model':
+        if (!(await switchModel(change.value))) return;
+        setConfigValue('default_model', change.value);
+        console.log(c.dim(`Default model: ${change.value} (this session uses it too).`));
+        break;
+      case 'effort':
+        settings.effort = change.value;
+        agent.effort = change.value;
+        console.log(c.dim(`Effort: ${change.value ?? 'default'} (saved, and used in this session).`));
+        break;
+      case 'statusline':
+        settings.statusline = change.value;
+        console.log(c.dim(`Status line ${change.value ? 'on' : 'off'}.`));
+        break;
+      case 'autosave':
+        settings.autosave = change.value;
+        console.log(c.dim(`Autosave ${change.value ? 'on' : 'off'}.`));
+        break;
+    }
+    saveSessionSettings(settings);
+    save();
+  };
 
   rl.on('SIGINT', () => {
     if (current) {
@@ -215,8 +551,24 @@ export async function runSession(options: { dir?: string; model?: string }): Pro
 
   console.log(`${c.bold('Venice')}  ${c.dim('folder')} ${terminalSafe(workspace.root)}  ${c.dim('model')} ${agent.model}`);
   console.log(c.dim('Type a message, /help for commands. Every file write asks for your approval.\n'));
+  if (continueNote) console.log(c.dim(continueNote));
+  if (resumed) {
+    if (resumed.root !== workspace.root) console.log(c.yellow(`  This session was saved in ${terminalSafe(resumed.root)}.`));
+    open(resumed);
+    console.log();
+  }
 
   for (;;) {
+    if (settings.statusline) {
+      console.log(c.dim(formatStatusLine({
+        model: agent.model,
+        contextTokens: agent.contextTokens,
+        contextLimit: modelContext(modelInfo(agent.model)),
+        effort: agent.effort,
+        keyHint,
+        limits,
+      }, process.stdout.columns || undefined)));
+    }
     let line: string;
     try {
       line = (await ask(rl, c.bold('> '))).trim();
@@ -228,19 +580,15 @@ export async function runSession(options: { dir?: string; model?: string }): Pro
     const command = parseSlashCommand(line);
     if (command) {
       if (command.kind === 'exit') break;
-      if (command.kind === 'help') console.log(SESSION_HELP);
-      if (command.kind === 'new') {
-        agent.reset();
-        console.log(c.dim('Started a new conversation.'));
+      try {
+        await runCommand(command);
+      } catch (error) {
+        if (error instanceof AgentCancelledError) console.log(c.dim('  (cancelled)'));
+        else console.log(c.yellow(terminalSafe(error instanceof Error ? error.message : String(error))));
+      } finally {
+        current = undefined;
       }
-      if (command.kind === 'model') {
-        if (command.id) agent.model = command.id;
-        console.log(c.dim(`Model: ${agent.model}`));
-      }
-      if (command.kind === 'usage') {
-        console.log(c.dim(`Tokens this session: ${agent.usage.prompt_tokens} in, ${agent.usage.completion_tokens} out`));
-      }
-      if (command.kind === 'unknown') console.log(c.yellow(`Unknown command /${terminalSafe(command.name)}. Type /help.`));
+      console.log();
       continue;
     }
 
@@ -258,12 +606,108 @@ export async function runSession(options: { dir?: string; model?: string }): Pro
       }
       await agent.send(content, current.signal);
       process.stdout.write('\n\n');
+      save();
     } catch (error) {
       if (writing) process.stdout.write('\n');
       if (error instanceof AgentCancelledError) console.log(c.dim('  (cancelled)\n'));
       else console.log(c.red(`  Error: ${terminalSafe(error instanceof Error ? error.message : String(error))}\n`));
     } finally {
       current = undefined;
+    }
+  }
+
+  async function runCommand(command: Exclude<SlashCommand, { kind: 'exit' }>): Promise<void> {
+    switch (command.kind) {
+      case 'help':
+        console.log(SESSION_HELP);
+        return;
+      case 'new':
+        save();
+        agent.load([], { prompt_tokens: 0, completion_tokens: 0 });
+        sessionId = newSessionId();
+        createdAt = new Date().toISOString();
+        title = undefined;
+        console.log(c.dim('Started a new conversation. The previous one can be continued with /resume.'));
+        return;
+      case 'resume': {
+        const sessions = listSessions({ root: workspace.root }).filter((session) => session.id !== sessionId);
+        if (!command.target) {
+          if (sessions.length === 0) {
+            console.log(c.dim('No other saved sessions in this folder.'));
+            return;
+          }
+          for (const entry of formatSessionList(sessions.slice(0, RESUME_LIST_LENGTH))) console.log(terminalSafe(entry));
+          console.log(c.dim('Continue one with /resume <number>.'));
+          return;
+        }
+        const found = findSession(sessions, command.target) ?? loadSession(command.target);
+        if (!found) {
+          console.log(c.yellow(`No saved session "${terminalSafe(command.target)}". Type /resume to list them.`));
+          return;
+        }
+        if (found.root !== workspace.root) {
+          console.log(c.yellow(`That session belongs to ${terminalSafe(found.root)}. Open it with: venice --resume ${found.id}`));
+          return;
+        }
+        save();
+        open(found);
+        return;
+      }
+      case 'compact': {
+        if (agent.conversation.length === 0) {
+          console.log(c.dim('There is no conversation to compact yet.'));
+          return;
+        }
+        const before = agent.contextTokens;
+        console.log(c.dim('  Summarising the conversation... (Ctrl+C cancels)'));
+        current = new AbortController();
+        await agent.compact(current.signal, command.focus);
+        save();
+        console.log(c.dim(`  Compacted: about ${formatTokens(before)} → ${formatTokens(agent.contextTokens)} tokens. Files are read again when needed.`));
+        return;
+      }
+      case 'model':
+        if (!command.id) await printModels();
+        else if (await switchModel(command.id)) {
+          save();
+          console.log(c.dim(`Model: ${agent.model}`));
+        }
+        return;
+      case 'effort': {
+        if (!command.level) {
+          console.log(`Effort: ${agent.effort ?? 'default'}`);
+          console.log(c.dim(`Levels: ${REASONING_EFFORTS.join(', ')}, default. Set it with /effort <level>.`));
+          await catalogReady;
+          const info = modelInfo(agent.model);
+          if (info && !supportsEffort(info)) console.log(c.dim(`${agent.model} does not support reasoning effort.`));
+          return;
+        }
+        const effort = parseEffort(command.level);
+        await catalogReady;
+        const info = modelInfo(agent.model);
+        if (effort && info && !supportsEffort(info)) {
+          console.log(c.yellow(`${agent.model} does not support reasoning effort. Pick another model with /model.`));
+          return;
+        }
+        agent.effort = effort;
+        save();
+        console.log(c.dim(`Effort: ${effort ?? 'default'} for this session. Use /settings effort ${command.level} to keep it.`));
+        return;
+      }
+      case 'status':
+        await printStatus();
+        return;
+      case 'settings':
+        if (!command.key) printSettings();
+        else await changeSetting(command.key, command.value);
+        return;
+      case 'usage':
+        console.log(c.dim(`Tokens this session: ${agent.usage.prompt_tokens} in, ${agent.usage.completion_tokens} out`));
+        console.log(c.dim(`Context now: about ${formatTokens(agent.contextTokens)} tokens`));
+        return;
+      case 'unknown':
+        console.log(c.yellow(`Unknown command /${terminalSafe(command.name)}. Type /help.`));
+        return;
     }
   }
 
@@ -278,7 +722,10 @@ export function argvWithDefaultCommand(
   argv: readonly string[],
   isTerminal = Boolean(process.stdin.isTTY && process.stdout.isTTY)
 ): string[] {
-  return argv.length <= 2 && isTerminal ? [...argv, 'session'] : [...argv];
+  if (argv.length <= 2) return isTerminal ? [...argv, 'session'] : [...argv];
+  // `venice --continue`, `venice -m <id>`...: session options without the command name.
+  const flag = argv[2].split('=')[0];
+  return SESSION_FLAGS.has(flag) ? [argv[0], argv[1], 'session', ...argv.slice(2)] : [...argv];
 }
 
 export function registerSessionCommand(program: Command): void {
@@ -287,7 +734,9 @@ export function registerSessionCommand(program: Command): void {
     .description('Start an interactive session in the current folder (also: venice with no command)')
     .option('-d, --dir <path>', 'Folder the session works in (default: current folder)')
     .option('-m, --model <id>', 'Model to use (default: the configured default model)')
-    .action(async (options: { dir?: string; model?: string }) => {
+    .option('-c, --continue', "Continue the folder's most recent saved session")
+    .option('-r, --resume <id>', 'Continue a saved session by id (see /resume)')
+    .action(async (options: SessionOptions) => {
       await runSession(options);
       process.exit(0);
     });

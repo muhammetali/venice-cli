@@ -6,6 +6,7 @@
 
 import { chatCompletionStream } from './api.js';
 import { reconstructStreamToolCalls, type StreamToolCallDelta } from './stream-tool-calls.js';
+import type { ReasoningEffort } from './structured-output.js';
 import {
   executeWorkspaceTool,
   WORKSPACE_TOOLS,
@@ -13,7 +14,7 @@ import {
   type Workspace,
   type WorkspaceToolEvent,
 } from './workspace.js';
-import type { Message, MessageContent } from '../types/index.js';
+import { messageContentToText, type Message, type MessageContent } from '../types/index.js';
 
 /** Tool rounds allowed for one user message before the loop stops. */
 export const MAX_TOOL_ROUNDS = 25;
@@ -21,6 +22,22 @@ export const MAX_TOOL_ROUNDS = 25;
 export type ChatStream = typeof chatCompletionStream;
 
 export type Usage = { prompt_tokens: number; completion_tokens: number };
+
+/** Characters of one tool result kept in the transcript /compact summarises. */
+const COMPACT_TOOL_RESULT_CHARS = 2000;
+/** The most recent characters of the conversation /compact sends. */
+const COMPACT_TRANSCRIPT_CHARS = 200_000;
+
+export const COMPACT_SUMMARY_PREFIX = 'Summary of our conversation so far:';
+/** The reply that follows the summary, so the conversation keeps alternating. */
+export const COMPACT_ACKNOWLEDGEMENT = 'Understood. I will continue from this summary.';
+
+const COMPACT_SYSTEM_PROMPT = [
+  'You summarise a conversation between a user and a coding assistant that works on files in a folder.',
+  'Write a summary the assistant can continue from: the goals, decisions made, files read or changed and what changed in them,',
+  'open questions and the next steps. Keep file paths, names and exact values. Write in the language the user used.',
+  'Answer with the summary only.',
+].join(' ');
 
 export class AgentCancelledError extends Error {
   constructor() {
@@ -36,6 +53,8 @@ export interface AgentHooks {
   /** Called once a round when the model starts reasoning before it answers. */
   onReasoning?: () => void;
   onToolEvent?: (event: WorkspaceToolEvent) => void;
+  /** Headers of each successful chat response, which carry rate limits and the balance. */
+  onResponseHeaders?: (headers: Headers) => void;
 }
 
 export function agentSystemPrompt(root: string): string {
@@ -63,9 +82,48 @@ function abortPromise(signal: AbortSignal | undefined): { promise: Promise<never
   return { promise, dispose: () => signal.removeEventListener('abort', onAbort) };
 }
 
+function truncate(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}\n[... ${text.length - max} more characters]` : text;
+}
+
+/** The conversation as plain text for /compact; tool results are shortened. */
+export function compactTranscript(messages: readonly Message[]): string {
+  const lines: string[] = [];
+  for (const message of messages) {
+    if (message.role === 'system') continue;
+    const text = messageContentToText(message.content);
+    if (message.role === 'user') lines.push(`User: ${text}`);
+    else if (message.role === 'tool') lines.push(`Tool result: ${truncate(text, COMPACT_TOOL_RESULT_CHARS)}`);
+    else {
+      if (text) lines.push(`Assistant: ${text}`);
+      for (const call of message.tool_calls ?? []) {
+        lines.push(`Assistant called ${call.function.name}(${truncate(call.function.arguments, 300)})`);
+      }
+    }
+  }
+  const transcript = lines.join('\n\n');
+  return transcript.length > COMPACT_TRANSCRIPT_CHARS
+    ? `[earlier conversation left out]\n${transcript.slice(-COMPACT_TRANSCRIPT_CHARS)}`
+    : transcript;
+}
+
+/** A rough token count (four characters a token) for when the API has not reported one yet. */
+export function estimateTokens(messages: readonly Message[]): number {
+  let characters = 0;
+  for (const message of messages) {
+    characters += messageContentToText(message.content).length;
+    for (const call of message.tool_calls ?? []) characters += call.function.name.length + call.function.arguments.length;
+  }
+  return Math.ceil(characters / 4);
+}
+
 export class Agent {
   model: string;
+  /** Reasoning effort sent with every request; undefined leaves it to the model. */
+  effort?: ReasoningEffort;
   private messages: Message[];
+  /** Tokens of the last request plus its reply: the size of the context as the API counted it. */
+  private reportedContext: number | undefined;
   private readonly workspace: Workspace;
   private readonly hooks: AgentHooks;
   private readonly stream: ChatStream;
@@ -83,8 +141,59 @@ export class Agent {
     return this.messages;
   }
 
+  /** The conversation without the system prompt, as saved for /resume. */
+  get conversation(): Message[] {
+    return this.messages.slice(1);
+  }
+
+  /** Tokens the conversation takes: the API's count after a reply, an estimate before one. */
+  get contextTokens(): number {
+    return this.reportedContext ?? estimateTokens(this.messages);
+  }
+
   reset(): void {
     this.messages = this.messages.slice(0, 1);
+    this.reportedContext = undefined;
+  }
+
+  /** Continues a saved conversation (without its system prompt) and its token totals. */
+  load(conversation: readonly Message[], usage?: Usage): void {
+    this.messages = [this.messages[0], ...conversation.filter((message) => message.role !== 'system')];
+    this.reportedContext = undefined;
+    if (usage) {
+      this.usage.prompt_tokens = usage.prompt_tokens;
+      this.usage.completion_tokens = usage.completion_tokens;
+    }
+  }
+
+  /**
+   * Replaces the conversation with a summary the model writes, so long
+   * sessions stop resending every file they read. On an error or a cancel the
+   * conversation stays as it was. Returns the summary.
+   */
+  async compact(signal?: AbortSignal, focus?: string): Promise<string> {
+    if (this.messages.length <= 1) throw new Error('There is no conversation to compact yet.');
+    if (signal?.aborted) throw new AgentCancelledError();
+    const instructions = focus?.trim() ? `\n\nFocus the summary on: ${focus.trim()}` : '';
+    const request: Message[] = [
+      { role: 'system', content: COMPACT_SYSTEM_PROMPT },
+      { role: 'user', content: `${compactTranscript(this.messages)}${instructions}` },
+    ];
+    const aborted = abortPromise(signal);
+    try {
+      const { text } = await this.streamRound(aborted.promise, request, false);
+      const summary = text.trim();
+      if (!summary) throw new Error('The model returned an empty summary; the conversation was kept.');
+      this.messages = [
+        this.messages[0],
+        { role: 'user', content: `${COMPACT_SUMMARY_PREFIX}\n\n${summary}` },
+        { role: 'assistant', content: COMPACT_ACKNOWLEDGEMENT },
+      ];
+      this.reportedContext = undefined;
+      return summary;
+    } finally {
+      aborted.dispose();
+    }
   }
 
   /**
@@ -98,7 +207,7 @@ export class Agent {
     const aborted = abortPromise(signal);
     try {
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-        const { text, toolCalls } = await this.streamRound(aborted.promise);
+        const { text, toolCalls } = await this.streamRound(aborted.promise, this.messages, true);
         this.messages.push({
           role: 'assistant',
           content: text,
@@ -128,11 +237,14 @@ export class Agent {
     }
   }
 
-  private async streamRound(aborted: Promise<never> | undefined) {
-    const iterator = this.stream(this.messages, {
+  /** One request. A conversation round streams its reply and may call tools; a summary round does neither. */
+  private async streamRound(aborted: Promise<never> | undefined, messages: Message[], conversation: boolean) {
+    const iterator = this.stream(messages, {
       model: this.model,
-      tools: WORKSPACE_TOOLS,
+      ...(conversation ? { tools: WORKSPACE_TOOLS } : {}),
       venice_parameters: { strip_thinking_response: true },
+      ...(this.effort ? { reasoning_effort: this.effort } : {}),
+      ...(this.hooks.onResponseHeaders ? { onHeaders: this.hooks.onResponseHeaders } : {}),
     });
     let text = '';
     let reasoningShown = false;
@@ -142,18 +254,21 @@ export class Agent {
         const next = aborted ? await Promise.race([iterator.next(), aborted]) : await iterator.next();
         if (next.done) break;
         const chunk = next.value;
-        if (chunk.reasoning_content && !reasoningShown) {
+        if (conversation && chunk.reasoning_content && !reasoningShown) {
           reasoningShown = true;
           this.hooks.onReasoning?.();
         }
         if (chunk.content) {
           text += chunk.content;
-          this.hooks.onText?.(chunk.content);
+          if (conversation) this.hooks.onText?.(chunk.content);
         }
-        if (chunk.tool_calls) deltas.push(...(chunk.tool_calls as StreamToolCallDelta[]));
+        if (conversation && chunk.tool_calls) deltas.push(...(chunk.tool_calls as StreamToolCallDelta[]));
         if (chunk.usage) {
-          this.usage.prompt_tokens += chunk.usage.prompt_tokens ?? 0;
-          this.usage.completion_tokens += chunk.usage.completion_tokens ?? 0;
+          const prompt = chunk.usage.prompt_tokens ?? 0;
+          const completion = chunk.usage.completion_tokens ?? 0;
+          this.usage.prompt_tokens += prompt;
+          this.usage.completion_tokens += completion;
+          if (conversation) this.reportedContext = prompt + completion;
         }
         if (chunk.done) break;
       }

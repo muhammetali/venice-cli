@@ -2,7 +2,19 @@ import assert from 'node:assert/strict';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import test from 'node:test';
-import { argvWithDefaultCommand, collectMentions, parseSlashCommand } from './session.js';
+import {
+  argvWithDefaultCommand,
+  collectMentions,
+  formatSessionList,
+  lastReplyPreview,
+  parseEffort,
+  parseSettingChange,
+  parseSlashCommand,
+  relativeTime,
+  SESSION_HELP,
+} from './session.js';
+import { COMPACT_ACKNOWLEDGEMENT, COMPACT_SUMMARY_PREFIX } from '../lib/agent.js';
+import type { SessionRecord } from '../lib/session-store.js';
 
 test('bare venice on a terminal opens the session; scripts keep the old behaviour', () => {
   assert.deepEqual(argvWithDefaultCommand(['node', 'venice'], true), ['node', 'venice', 'session']);
@@ -59,4 +71,103 @@ test('collectMentions expands ~ and never attaches secrets', () => {
   assert.deepEqual(attachments.images, [path.join(os.homedir(), 'Downloads', 'a.png')]);
   assert.deepEqual(attachments.files, []);
   assert.deepEqual(skipped, ['.env']);
+});
+
+test('session options alone open the session too', () => {
+  assert.deepEqual(argvWithDefaultCommand(['node', 'venice', '--continue'], true), ['node', 'venice', 'session', '--continue']);
+  assert.deepEqual(argvWithDefaultCommand(['node', 'venice', '-c'], false), ['node', 'venice', 'session', '-c']);
+  assert.deepEqual(argvWithDefaultCommand(['node', 'venice', '--resume', 'abcd'], true), ['node', 'venice', 'session', '--resume', 'abcd']);
+  assert.deepEqual(argvWithDefaultCommand(['node', 'venice', '--model=kimi-k3'], true), ['node', 'venice', 'session', '--model=kimi-k3']);
+  assert.deepEqual(argvWithDefaultCommand(['node', 'venice', '--version'], true), ['node', 'venice', '--version']);
+  assert.deepEqual(argvWithDefaultCommand(['node', 'venice', 'session', '-c'], true), ['node', 'venice', 'session', '-c']);
+});
+
+test('parseSlashCommand recognises the session management commands', () => {
+  assert.deepEqual(parseSlashCommand('/resume'), { kind: 'resume', target: undefined });
+  assert.deepEqual(parseSlashCommand('/resume 2'), { kind: 'resume', target: '2' });
+  assert.deepEqual(parseSlashCommand('/continue ab12cd'), { kind: 'resume', target: 'ab12cd' });
+  assert.deepEqual(parseSlashCommand('/compact'), { kind: 'compact', focus: undefined });
+  assert.deepEqual(parseSlashCommand('/compact  keep the API decisions '), { kind: 'compact', focus: 'keep the API decisions' });
+  assert.deepEqual(parseSlashCommand('/effort'), { kind: 'effort', level: undefined });
+  assert.deepEqual(parseSlashCommand('/effort HIGH'), { kind: 'effort', level: 'high' });
+  assert.deepEqual(parseSlashCommand('/status'), { kind: 'status' });
+  assert.deepEqual(parseSlashCommand('/settings'), { kind: 'settings', key: undefined, value: undefined });
+  assert.deepEqual(parseSlashCommand('/settings statusline off'), { kind: 'settings', key: 'statusline', value: 'off' });
+  assert.deepEqual(parseSlashCommand('/config model kimi-k3'), { kind: 'settings', key: 'model', value: 'kimi-k3' });
+});
+
+test('parseEffort accepts the levels and default, and rejects the rest', () => {
+  assert.equal(parseEffort('high'), 'high');
+  assert.equal(parseEffort(' Max '), 'max');
+  assert.equal(parseEffort('default'), undefined);
+  assert.equal(parseEffort('off'), undefined);
+  assert.throws(() => parseEffort('extreme'), /Unknown effort "extreme"/);
+});
+
+test('parseSettingChange validates the key and the value', () => {
+  assert.deepEqual(parseSettingChange('model', ' kimi-k3 '), { key: 'model', value: 'kimi-k3' });
+  assert.deepEqual(parseSettingChange('effort', 'low'), { key: 'effort', value: 'low' });
+  assert.deepEqual(parseSettingChange('effort', 'default'), { key: 'effort', value: undefined });
+  assert.deepEqual(parseSettingChange('statusline', 'off'), { key: 'statusline', value: false });
+  assert.deepEqual(parseSettingChange('autosave', 'ON'), { key: 'autosave', value: true });
+  assert.throws(() => parseSettingChange('autosave', 'maybe'), /on or off/);
+  assert.throws(() => parseSettingChange('theme', 'dark'), /Unknown setting "theme"/);
+  assert.throws(() => parseSettingChange('model', undefined), /Give a value/);
+});
+
+const NOW = Date.parse('2026-12-11T12:00:00.000Z');
+
+test('relativeTime says how long ago a session was used', () => {
+  assert.equal(relativeTime('2026-12-11T11:59:40.000Z', NOW), 'just now');
+  assert.equal(relativeTime('2026-12-11T11:55:00.000Z', NOW), '5m ago');
+  assert.equal(relativeTime('2026-12-11T09:00:00.000Z', NOW), '3h ago');
+  assert.equal(relativeTime('2026-12-09T12:00:00.000Z', NOW), '2d ago');
+  assert.equal(relativeTime('2026-11-01T12:00:00.000Z', NOW), '2026-11-01');
+  assert.equal(relativeTime('garbage', NOW), 'unknown time');
+});
+
+function savedSession(overrides: Partial<SessionRecord> = {}): SessionRecord {
+  return {
+    id: '1234abcd-0000-4000-8000-000000000000',
+    root: '/work',
+    model: 'm',
+    title: 'fix the bug',
+    createdAt: '2026-12-11T10:00:00.000Z',
+    updatedAt: '2026-12-11T11:00:00.000Z',
+    messages: [
+      { role: 'user', content: 'fix the bug' },
+      { role: 'assistant', content: 'line 1\nline 2\nline 3\nline 4\nline 5' },
+      { role: 'user', content: 'thanks' },
+    ],
+    usage: { prompt_tokens: 0, completion_tokens: 0 },
+    ...overrides,
+  };
+}
+
+test('formatSessionList numbers the sessions with their age, size and short id', () => {
+  assert.deepEqual(formatSessionList([savedSession(), savedSession({ title: 'other', messages: [{ role: 'user', content: 'x' }] })], NOW), [
+    ' 1. fix the bug  (1h ago, 2 messages, 1234abcd)',
+    ' 2. other  (1h ago, 1 message, 1234abcd)',
+  ]);
+});
+
+test('lastReplyPreview shows the start of the last reply', () => {
+  assert.equal(lastReplyPreview(savedSession()), 'line 1\nline 2\nline 3\nline 4\n...');
+  assert.equal(lastReplyPreview(savedSession({ messages: [{ role: 'user', content: 'q' }] })), undefined);
+});
+
+test('the help lists every command', () => {
+  for (const name of ['/resume', '/compact', '/model', '/effort', '/status', '/settings', '/usage', '/new', '/exit']) {
+    assert.ok(SESSION_HELP.includes(name), name);
+  }
+});
+
+test('after /compact the preview shows the summary instead of the acknowledgement', () => {
+  const preview = lastReplyPreview(savedSession({
+    messages: [
+      { role: 'user', content: `${COMPACT_SUMMARY_PREFIX}\n\nWe fixed the parser.` },
+      { role: 'assistant', content: COMPACT_ACKNOWLEDGEMENT },
+    ],
+  }));
+  assert.equal(preview, `${COMPACT_SUMMARY_PREFIX}\n\nWe fixed the parser.`);
 });

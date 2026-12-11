@@ -151,7 +151,21 @@ Apply this change? (y/n) y
 - The model lists and reads files itself. **Every write shows a diff and waits for `y`.**
 - It works only inside the folder; `../` and symbolic links cannot leave it. `.env` files (except `.env.example`), private keys, `.credentials*`, `.git` and `node_modules` are blocked for reading, listing, writing and `@` attachments.
 - `@path` attaches a file, image, audio or video to your message (paths relative to the folder, or `~/...`).
-- `/help`, `/new` (`/clear`), `/model [id]`, `/usage`, `/exit` (`/quit`, Ctrl+D). Ctrl+C cancels the current reply; press it twice on an empty line to quit.
+- Commands:
+  - `/help`: list the commands.
+  - `/new` (`/clear`): start a new conversation.
+  - `/resume [n|id]`: list this folder's saved sessions, or continue one.
+  - `/compact [focus]`: replace the conversation with a summary to free context.
+  - `/model [id]`: list the models, or switch to one.
+  - `/effort [level]`: set the reasoning effort.
+  - `/status`: show the model, context, API key, tier, balance and rate limits.
+  - `/settings [key value]`: show or change the saved settings `model`, `effort`, `statusline` and `autosave`.
+  - `/usage`: show the tokens used in this session.
+  - `/exit` (`/quit`, Ctrl+D): quit.
+
+  Ctrl+C cancels the current reply; press it twice on an empty line to quit.
+- A status line above the prompt shows the model, how full the context is, the effort, the requests left in the rate-limit window, the balance and the end of the API key. Turn it off with `/settings statusline off`.
+- Conversations are saved after every reply in `~/.venice/sessions/`, readable only by you. Attachments are stored as placeholders such as `[image]`. `venice --continue` (`-c`) continues the folder's last session, and `venice --resume <id>` continues a specific one. Turn saving off with `/settings autosave off`.
 - Limits: files up to 256 KB are read and 1 MB written; one message may take up to 25 tool rounds.
 - The session needs a terminal. In scripts and pipes, `venice` alone prints the help as before.
 

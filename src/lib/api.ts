@@ -626,6 +626,8 @@ export interface ChatCompletionRequestOptions {
   max_completion_tokens?: number;
   stop?: string[];
   recordUsage?: boolean;
+  /** Called with the response headers of a successful request (rate limits, balance). */
+  onHeaders?: (headers: Headers) => void;
 }
 
 function tokenCounts(
@@ -800,6 +802,7 @@ export async function* chatCompletionStream(
     stream: true,
     showSpinner: false,
     additionalHeaders: options.additionalHeaders,
+    onHeaders: options.onHeaders,
   });
 
   const contentType = response.headers.get('content-type');
