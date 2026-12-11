@@ -47,6 +47,8 @@ export interface SessionSettings {
   statusline: boolean;
   /** Save the conversation after every reply. */
   autosave: boolean;
+  /** After a !command the model reads the output and replies at once; undefined is on. */
+  shellreply?: boolean;
 }
 
 export const DEFAULT_SESSION_SETTINGS: SessionSettings = { statusline: true, autosave: true };
@@ -225,6 +227,7 @@ export function loadSessionSettings(baseDir?: string): SessionSettings {
   if (!isRecord(parsed)) return settings;
   if (typeof parsed.statusline === 'boolean') settings.statusline = parsed.statusline;
   if (typeof parsed.autosave === 'boolean') settings.autosave = parsed.autosave;
+  if (typeof parsed.shellreply === 'boolean') settings.shellreply = parsed.shellreply;
   if (typeof parsed.mode === 'string' && isPermissionMode(parsed.mode)) settings.mode = parsed.mode;
   if (typeof parsed.effort === 'string' && REASONING_EFFORTS.includes(parsed.effort as ReasoningEffort)) {
     settings.effort = parsed.effort as ReasoningEffort;

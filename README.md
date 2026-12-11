@@ -165,7 +165,7 @@ Apply this change? (y)es, (n)o, (a)lways for this file y
 - **`/undo`** reverts the files the model changed in its last turn (new files are deleted); run it again for the turn before. A file that changed since is left alone and reported.
 - It works only inside the folder; `../` and symbolic links cannot leave it. `.env` files (except `.env.example`), private keys, `.credentials*`, `.git` and `node_modules` are blocked for reading, listing, writing and `@` attachments.
 - `@path` attaches a file, image, audio or video to your message (paths relative to the folder, or `~/...`).
-- `!command` runs a shell command in the folder (`!npm test`, `!git status`). Its output shows as it comes, and the model reads it (up to 30,000 characters, colours removed) with your next message, so you can ask "why did this fail?". Ctrl+C stops the command, not the session. The command uses your shell and can read the keyboard.
+- `!command` runs a shell command in the folder (`!npm test`, `!git status`). Its output shows as it comes; then the model reads it (up to 30,000 characters, colours removed) and replies, so when it asks you to run something it carries on by itself. With `/settings shellreply off` it reads the output only with your next message instead. Ctrl+C stops the command, not the session. The command uses your shell and can read the keyboard.
   - **sudo**: when a command needs your password, a system dialog asks for it instead of the terminal. On macOS this is a password window, or Touch ID if it is set up for sudo (`/etc/pam.d/sudo_local` with `pam_tid.so`; the session shows how once if it is not). On Linux it is zenity, kdialog or an ssh-askpass, and a fingerprint reader works if PAM has it for sudo. The password goes from the dialog straight to sudo and never through the CLI. Without a desktop session, sudo asks in the terminal as usual.
   - Keep in mind that the output is shared with the model, including anything secret a command prints.
 - Pasting never submits the prompt. A pasted line goes in as it is; several lines show as `[Pasted text #1 +12 lines]` and are sent in full when you press Enter.
@@ -179,7 +179,7 @@ Apply this change? (y)es, (n)o, (a)lways for this file y
   - `/status`: show the model, context, API key, tier, balance and rate limits.
   - `/permissions [args]`: show or change the permission mode and rules (see above).
   - `/undo`: revert the model's last file changes.
-  - `/settings [key value]`: show or change the saved settings `model`, `effort`, `mode`, `statusline` and `autosave`.
+  - `/settings [key value]`: show or change the saved settings `model`, `effort`, `mode`, `statusline`, `autosave` and `shellreply`.
   - `/usage`: show the tokens used in this session.
   - `/exit` (`/quit`, Ctrl+D): quit.
 
@@ -191,7 +191,7 @@ Apply this change? (y)es, (n)o, (a)lways for this file y
   - Esc closes the menu.
 
   Once the arrows browse history, they keep browsing it. A unique start of a name also runs it (`/res 2`).
-- The prompt sits between two lines, so it is easy to find. A two-line status bar, after [avenoxstatusline](https://github.com/muhammetali/avenoxstatusline), stays on the bottom rows of the terminal for the whole session, also while a reply streams in (on a terminal shorter than 10 rows it goes under the prompt instead). It shows:
+- The prompt box stays at the bottom of the terminal, as in other AI CLIs: the conversation scrolls above it, and pressing Enter never moves it. Your message goes into the conversation as `> message` and the box empties. The menu opens under the box, and approval questions are asked in it too. Under the box, a two-line status bar after [avenoxstatusline](https://github.com/muhammetali/avenoxstatusline) shows:
 
   ```
   ʕ•ᴥ•ʔ  kimi-k3 · high   req 2% · DIEM 4.50

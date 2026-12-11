@@ -179,3 +179,8 @@ test('/effort offers no levels for a model without reasoning effort; /settings e
   assert.ok(slashSuggestions('/effort ', context).length > 0, 'unknown support keeps the levels');
   assert.ok(slashSuggestions('/settings effort ', { ...context, effortSupported: false }).length > 0);
 });
+
+test('/settings offers shellreply with on and off', () => {
+  assert.ok(values('/settings ').includes('/settings shellreply '));
+  assert.deepEqual(values('/settings shellreply '), ['/settings shellreply on', '/settings shellreply off']);
+});

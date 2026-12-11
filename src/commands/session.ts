@@ -37,7 +37,6 @@ import {
   pasteInsertion,
   PasteStore,
 } from '../lib/paste.js';
-import { PinnedStatus } from '../lib/pinned-status.js';
 import {
   describeResult,
   parseShellLine,
@@ -48,7 +47,7 @@ import {
   touchIdForSudo,
   usesSudo,
 } from '../lib/shell-command.js';
-import { PromptFooter, promptRule } from '../lib/prompt-footer.js';
+import { BottomPanel, promptRule, SilentOutput } from '../lib/bottom-panel.js';
 import { commandName, FORK_COMMAND } from '../lib/self-update.js';
 import { readForkVersion } from '../lib/fork-version.js';
 import {
@@ -117,7 +116,6 @@ const RESUME_LIST_LENGTH = 10;
 const MODEL_LIST_LENGTH = 30;
 const GIT_INFO_TTL_MS = 5000;
 const MENU_LABEL_WIDTH = 24;
-const STATUS_BAR_ROWS = 2;
 
 export { parseSlashCommand, SESSION_HELP, type SlashCommand } from '../lib/slash-commands.js';
 
@@ -174,7 +172,7 @@ export type SettingChange =
   | { key: 'model'; value: string }
   | { key: 'effort'; value: ReasoningEffort | undefined }
   | { key: 'mode'; value: PermissionMode }
-  | { key: 'statusline' | 'autosave'; value: boolean };
+  | { key: 'statusline' | 'autosave' | 'shellreply'; value: boolean };
 
 /** The change `/settings <key> <value>` asks for. */
 export function parseSettingChange(key: string, value: string | undefined): SettingChange {
@@ -190,7 +188,7 @@ export function parseSettingChange(key: string, value: string | undefined): Sett
     case 'mode':
       return { key, value: parsePermissionMode(value) };
     default:
-      return { key: key as 'statusline' | 'autosave', value: parseSwitch(value, key) };
+      return { key: key as 'statusline' | 'autosave' | 'shellreply', value: parseSwitch(value, key) };
   }
 }
 
@@ -405,9 +403,15 @@ export async function runSession(options: SessionOptions): Promise<void> {
   // Keys reach readline through this stream, so the menu can take Up, Down,
   // Tab, Enter and Escape for itself while it is open.
   const keys = new PassThrough({ encoding: 'utf8' });
+  // On a terminal the bottom panel draws the line; readline only edits it.
+  const tty = Boolean(process.stdout.isTTY);
+  let panel: BottomPanel | undefined;
+  /** A question (the main prompt or an approval) is open. */
+  let questionOpen = false;
+  let inputPrompt = '> ';
   const rl = readline.createInterface({
     input: keys,
-    output: process.stdout,
+    output: tty ? new SilentOutput(process.stdout) : process.stdout,
     terminal: true,
     historySize: 200,
     completer: (line: string) => completeSlashLine(line, suggestionContext()),
@@ -427,18 +431,23 @@ export async function runSession(options: SessionOptions): Promise<void> {
   const onStdinKey = (text: string | undefined, key: MenuKey & { sequence?: string } | undefined) => {
     const sequence = key?.sequence ?? text;
     if (sequence === undefined) return;
+    // The terminal's answer to the panel's cursor position question.
+    const report = /^\x1b\[(\d+);(\d+)R$/.exec(sequence);
+    if (report && panel?.cursorReport(Number(report[1]), Number(report[2]))) return;
+    // While a reply is written only Ctrl+C counts (it stops the reply).
+    if (panel && !questionOpen && !(key?.ctrl && key.name === 'c')) return;
     const pasted = collector.key(key?.name, sequence);
     if (pasted === 'taken') return;
     if (pasted) {
       // Several lines become a placeholder at the main prompt, expanded on submit.
       const insert = pasteInsertion(pasted.text, menuActive ? pastes : undefined);
       if (insert) rl.write(insert);
-      if (menuActive) footer.render();
+      panel?.render();
       return;
     }
     if (menuActive && key?.name === 'tab' && key.shift) {
       setMode(nextPermissionMode(policy.mode));
-      footer.render();
+      panel?.render();
       return;
     }
     const items = menuActive ? slashSuggestions(rl.line, suggestionContext()) : [];
@@ -453,7 +462,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
       rl.write(action.line);
     }
     if (action.type === 'submit') rl.write(null, { name: 'return' });
-    else footer.render();
+    else panel?.render();
   };
   process.stdin.on('keypress', onStdinKey);
   process.stdin.resume();
@@ -514,7 +523,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
         console.log(c.green(`  applied (${verdict.reason}; /undo reverts it)`));
         return true;
       }
-      const answer = (await ask(rl, c.bold('Apply this change? (y)es, (n)o, (a)lways for this file '), current?.signal)).trim().toLowerCase();
+      const answer = (await question('Apply this change? (y)es, (n)o, (a)lways for this file ', current?.signal)).trim().toLowerCase();
       if (answer === 'a' || answer === 'always') {
         policy.allowedThisSession.add(file);
         console.log(c.green('  applied; this file will not ask again in this session'));
@@ -557,26 +566,50 @@ export async function runSession(options: SessionOptions): Promise<void> {
     folder: path.basename(workspace.root),
     ...git,
   }, columns, paint);
-  // The status bar stays on the bottom rows of the terminal, also while a
-  // reply streams in. On a terminal too short for that it goes under the prompt.
-  const pinned = new PinnedStatus(process.stdout, {
-    reserved: STATUS_BAR_ROWS,
-    lines: statusLines,
-    redrawBelow: () => {
-      if (!footer.showing) return false;
-      footer.render();
-      return true;
-    },
-  });
-  const footer = new PromptFooter(rl, keys as unknown as NodeJS.ReadStream, process.stdout, (typed, columns) => {
-    const lines = [promptRule(columns, c.dim)];
-    const items = menu.dismissed ? [] : slashSuggestions(typed, suggestionContext());
-    if (items.length > 0) lines.push(...formatMenu(items, columns, paint, menu.selected));
-    else if (typed.trimStart().startsWith('!')) lines.push(cutToWidth(c.cyan('! shell command') + c.dim(' · runs in this folder; the model reads the output with your next message'), columns));
-    else if (policy.mode !== 'ask') lines.push(modeHint(policy.mode, columns));
-    if (settings.statusline && !pinned.active) lines.push(...statusLines(columns));
-    return lines;
-  }, () => pinned.sequence());
+  // The prompt box, the menu and the status bar stay on the bottom rows;
+  // the conversation scrolls above them.
+  const shellHint = () => (settings.shellreply === false
+    ? ' · runs in this folder; the model reads the output with your next message'
+    : ' · runs in this folder; the model reads the output and replies');
+  if (tty) {
+    panel = new BottomPanel(process.stdout, {
+      input: () => (questionOpen ? { prompt: inputPrompt, line: rl.line, cursor: rl.cursor } : { prompt: '> ', line: '', cursor: 0 }),
+      parts: (columns, active) => {
+        const extra: string[] = [];
+        if (active && menuActive) {
+          const typed = rl.line;
+          const items = menu.dismissed ? [] : slashSuggestions(typed, suggestionContext());
+          if (items.length > 0) extra.push(...formatMenu(items, columns, paint, menu.selected));
+          else if (typed.trimStart().startsWith('!')) extra.push(cutToWidth(c.cyan('! shell command') + c.dim(shellHint()), columns));
+          else if (policy.mode !== 'ask') extra.push(modeHint(policy.mode, columns));
+        }
+        return { extra, status: settings.statusline ? statusLines(columns) : [] };
+      },
+      paint: {
+        prompt: (text, active) => (active ? c.bold(text) : c.dim(text)),
+        rule: (width) => promptRule(width, c.dim),
+      },
+    });
+    // After readline has handled a key, the line it holds is drawn again.
+    keys.on('keypress', () => panel?.render());
+  }
+
+  /** Asks in the box; the answer is echoed into the conversation. */
+  const question = async (prompt: string, signal?: AbortSignal, echo = true): Promise<string> => {
+    inputPrompt = prompt;
+    questionOpen = true;
+    panel?.beginInput();
+    try {
+      const answer = await ask(rl, panel ? prompt : c.bold(prompt), signal);
+      questionOpen = false;
+      if (panel) panel.endInput(echo ? `${c.bold(prompt)}${terminalSafe(answer)}` : undefined);
+      return answer;
+    } catch (error) {
+      questionOpen = false;
+      panel?.endInput();
+      throw error;
+    }
+  };
 
   let sessionId = resumed?.id ?? newSessionId();
   let createdAt = resumed?.createdAt ?? new Date().toISOString();
@@ -766,7 +799,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
   let touchIdTipShown = false;
   const disposeSudoDialog = () => sudoDialog?.dispose();
   process.on('exit', disposeSudoDialog);
-  const runShell = async (shellCommand: string) => {
+  const runShell = async (shellCommand: string): Promise<string> => {
     if (sudoDialog === null) {
       try {
         sudoDialog = SudoDialog.create();
@@ -802,8 +835,9 @@ export async function runSession(options: SessionOptions): Promise<void> {
       // The terminal echoes ^C without a newline.
       if ((lastChunk && !lastChunk.endsWith('\n')) || result.signal === 'SIGINT') process.stdout.write('\n');
       const ok = result.code === 0;
-      console.log((ok ? c.dim : c.yellow)(`  (${describeResult(result)} · the model reads this with your next message)`));
-      agent.note(shellNote(shellCommand, result));
+      const later = settings.shellreply === false ? ' · the model reads this with your next message' : '';
+      console.log((ok ? c.dim : c.yellow)(`  (${describeResult(result)}${later})`));
+      return shellNote(shellCommand, result);
     } finally {
       process.off('SIGINT', ignoreInterrupt);
       for (const handler of interruptHandlers) process.on('SIGINT', handler as NodeJS.SignalsListener);
@@ -820,6 +854,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
     row('mode', `${settings.mode ?? 'ask'} ${c.dim('(permission mode for new sessions)')}`);
     row('statusline', settings.statusline ? 'on' : 'off');
     row('autosave', settings.autosave ? 'on' : 'off');
+    row('shellreply', settings.shellreply === false ? 'off' : 'on');
     console.log(c.dim('Change one with /settings <key> <value>, e.g. /settings effort high'));
   };
 
@@ -843,13 +878,18 @@ export async function runSession(options: SessionOptions): Promise<void> {
         break;
       case 'statusline':
         settings.statusline = change.value;
-        if (change.value) pinned.start();
-        else pinned.stop();
+        panel?.render();
         console.log(c.dim(`Status line ${change.value ? 'on' : 'off'}.`));
         break;
       case 'autosave':
         settings.autosave = change.value;
         console.log(c.dim(`Autosave ${change.value ? 'on' : 'off'}.`));
+        break;
+      case 'shellreply':
+        settings.shellreply = change.value;
+        console.log(c.dim(change.value
+          ? 'After !command the model reads the output and replies.'
+          : 'After !command the model reads the output with your next message.'));
         break;
     }
     saveSessionSettings(settings);
@@ -863,7 +903,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
     }
     if (rl.line.length > 0) {
       rl.write(null, { ctrl: true, name: 'u' });
-      footer.render();
+      panel?.render();
       return;
     }
     const now = Date.now();
@@ -872,10 +912,11 @@ export async function runSession(options: SessionOptions): Promise<void> {
       return;
     }
     lastInterrupt = now;
-    footer.erase();
-    process.stdout.write(c.dim('\n(Press Ctrl+C again or type /exit to quit)\n'));
-    rl.prompt();
-    footer.render();
+    if (panel) panel.print(`${c.dim('(Press Ctrl+C again or type /exit to quit)')}\n`);
+    else {
+      process.stdout.write(c.dim('\n(Press Ctrl+C again or type /exit to quit)\n'));
+      rl.prompt();
+    }
   });
 
   const fork = commandName() === FORK_COMMAND ? await readForkVersion() : undefined;
@@ -889,7 +930,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
     console.log();
   }
 
-  if (settings.statusline) pinned.start();
+  panel?.start();
 
   for (;;) {
     if (Date.now() - gitReadAt > GIT_INFO_TTL_MS) {
@@ -898,36 +939,28 @@ export async function runSession(options: SessionOptions): Promise<void> {
     }
     recentSessions = undefined;
     let line: string;
-    let raw: string;
-    // The line above the prompt; the footer draws the one below it.
-    process.stdout.write(`${promptRule((process.stdout.columns || 80) - 1, c.dim)}\n`);
     try {
-      const answer = ask(rl, c.bold('> '), undefined, () => {
-        menuActive = false;
-        footer.hideAfterSubmit(promptRule((process.stdout.columns || 80) - 1, c.dim));
-      });
       Object.assign(menu, newMenuState());
       menuActive = true;
-      footer.show();
-      raw = await answer;
+      // The echo keeps placeholders such as [Pasted text #1 +3 lines]; the model gets the text.
+      const raw = await question('> ', undefined, false).finally(() => {
+        menuActive = false;
+      });
       line = pastes.expand(raw).trim();
+      if (line !== '') panel?.print(`${c.bold('> ')}${terminalSafe(raw.trim())}\n`);
     } catch {
-      menuActive = false;
       break; // Ctrl+D or closed
     }
-    if (line === '') {
-      // Enter on an empty prompt: take back the box (the rule above, the
-      // prompt and the rule below), so it stays put instead of stacking up.
-      if (displayWidth(raw) + 2 < (process.stdout.columns || 80)) {
-        process.stdout.write(`\x1b[3A\r\x1b[J${pinned.sequence()}`);
-      }
-      continue;
-    }
+    if (line === '') continue; // the box stays as it is
 
     const shellCommand = parseShellLine(line);
     if (shellCommand !== undefined) {
       if (shellCommand === '') console.log(c.dim('Write a command after !, e.g. !git status'));
-      else await runShell(shellCommand);
+      else {
+        const note = await runShell(shellCommand);
+        if (settings.shellreply === false) agent.note(note);
+        else await sendMessage(note);
+      }
       continue;
     }
 
@@ -946,18 +979,27 @@ export async function runSession(options: SessionOptions): Promise<void> {
       continue;
     }
 
+    const { attachments, skipped } = collectMentions(line, workspace.root);
+    for (const name of skipped) console.log(c.yellow(`  Not attached (blocked file): ${terminalSafe(name)}`));
+    let content: MessageContent = line;
+    try {
+      if (attachmentCount(attachments) > 0) content = await buildUserMessageContent(line, attachments);
+    } catch (error) {
+      console.log(c.red(`  Error: ${terminalSafe(error instanceof Error ? error.message : String(error))}\n`));
+      continue;
+    }
+    for (const kind of ['images', 'files', 'audio', 'videos'] as const) {
+      for (const file of attachments[kind]) console.log(c.dim(`  Attached ${terminalSafe(workspace.display(file))}`));
+    }
+    await sendMessage(content);
+  }
+
+  /** Sends one message to the model and shows the reply; errors and Ctrl+C are reported, never thrown. */
+  async function sendMessage(content: MessageContent): Promise<void> {
     current = new AbortController();
     writing = false;
     out.filter = terminalFilter(process.stdout);
     try {
-      const { attachments, skipped } = collectMentions(line, workspace.root);
-      for (const name of skipped) console.log(c.yellow(`  Not attached (blocked file): ${terminalSafe(name)}`));
-      const content: MessageContent = attachmentCount(attachments) > 0
-        ? await buildUserMessageContent(line, attachments)
-        : line;
-      for (const kind of ['images', 'files', 'audio', 'videos'] as const) {
-        for (const file of attachments[kind]) console.log(c.dim(`  Attached ${terminalSafe(workspace.display(file))}`));
-      }
       journal.beginTurn();
       await agent.send(content, current.signal);
       process.stdout.write('\n\n');
@@ -1074,8 +1116,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
     }
   }
 
-  footer.dispose();
-  pinned.stop();
+  panel?.stop();
   rl.close();
   process.stdin.off('keypress', onStdinKey);
   if (process.stdin.isTTY) process.stdin.setRawMode(false);

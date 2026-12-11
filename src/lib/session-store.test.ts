@@ -155,3 +155,10 @@ test('the default permission mode is saved and an unknown one ignored', () => {
   fs.writeFileSync(path.join(base, 'session-settings.json'), '{"mode":"yolo"}');
   assert.equal(loadSessionSettings(base).mode, undefined);
 });
+
+test('shellreply is saved when set and left out by default', () => {
+  const base = tempBase();
+  assert.equal(loadSessionSettings(base).shellreply, undefined);
+  saveSessionSettings({ statusline: true, autosave: true, shellreply: false }, base);
+  assert.equal(loadSessionSettings(base).shellreply, false);
+});

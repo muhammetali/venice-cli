@@ -227,3 +227,8 @@ test('describeEffort explains the effort for each kind of model', () => {
   assert.equal(unknown[0], 'Effort: default');
   assert.match(unknown[2], /unknown \(the model list is not available\)/);
 });
+
+test('parseSettingChange reads shellreply as a switch', () => {
+  assert.deepEqual(parseSettingChange('shellreply', 'off'), { key: 'shellreply', value: false });
+  assert.throws(() => parseSettingChange('shellreply', 'maybe'), /on or off/);
+});
