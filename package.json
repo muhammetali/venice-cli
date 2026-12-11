@@ -5,7 +5,8 @@
   "type": "module",
   "main": "dist/index.js",
   "bin": {
-    "venice": "dist/index.js"
+    "venice": "dist/index.js",
+    "venice-mali": "dist/index.js"
   },
   "scripts": {
     "build": "tsc",

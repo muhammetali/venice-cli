@@ -30,17 +30,30 @@ import {
   type SessionRecord,
   type SessionSettings,
 } from '../lib/session-store.js';
+import { PromptFooter } from '../lib/prompt-footer.js';
+import { commandName } from '../lib/self-update.js';
 import {
   apiKeyHint,
   balancesOf,
   contextPercent,
+  displayWidth,
   fetchAccountLimits,
-  formatStatusLine,
+  formatStatusBar,
   formatTokens,
   limitsForModel,
   parseRateLimitHeaders,
+  readGitInfo,
+  type Painter,
   type RateLimitSnapshot,
 } from '../lib/status-line.js';
+import {
+  completeSlashLine,
+  parseSlashCommand,
+  SESSION_HELP,
+  SETTING_KEYS,
+  slashSuggestions,
+  type SlashCommand,
+} from '../lib/slash-commands.js';
 import { REASONING_EFFORTS, type ReasoningEffort } from '../lib/structured-output.js';
 import { isDeniedName, Workspace, type WorkspaceToolEvent } from '../lib/workspace.js';
 import type { MessageContent, Model } from '../types/index.js';
@@ -64,72 +77,10 @@ const ATTACHMENT_KINDS: Record<string, keyof ChatAttachments> = {
 
 const RESUME_LIST_LENGTH = 10;
 const MODEL_LIST_LENGTH = 30;
+const GIT_INFO_TTL_MS = 5000;
+const MENU_LABEL_WIDTH = 24;
 
-export const SESSION_HELP = `Commands:
-  /help                  Show this help
-  /new                   Start a new conversation (alias /clear)
-  /resume [n|id]         List this folder's saved sessions, or continue one
-  /compact [focus]       Replace the conversation with a summary to free context
-  /model [id]            Show the models, or change the model for this session
-  /effort [level]        Show or set the reasoning effort (${REASONING_EFFORTS.join('|')}|default)
-  /status                Model, context, API key, balance and rate limits
-  /settings [key value]  Show or change saved settings (model, effort, statusline, autosave)
-  /usage                 Tokens used in this session
-  /exit                  Quit (alias /quit, or Ctrl+D)
-
-Attach a file or image by writing @path, e.g. "summarise @report.pdf".
-The model can list and read files in the folder; every write is shown as a
-diff and needs your approval. Ctrl+C cancels the current reply.`;
-
-export type SlashCommand =
-  | { kind: 'help' }
-  | { kind: 'new' }
-  | { kind: 'model'; id?: string }
-  | { kind: 'usage' }
-  | { kind: 'resume'; target?: string }
-  | { kind: 'compact'; focus?: string }
-  | { kind: 'effort'; level?: string }
-  | { kind: 'status' }
-  | { kind: 'settings'; key?: string; value?: string }
-  | { kind: 'exit' }
-  | { kind: 'unknown'; name: string };
-
-/** The slash command in `line`, or undefined when the line is a message. */
-export function parseSlashCommand(line: string): SlashCommand | undefined {
-  const trimmed = line.trim();
-  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return undefined;
-  const [name = '', ...rest] = trimmed.slice(1).split(/\s+/);
-  const remainder = rest.join(' ').trim() || undefined;
-  switch (name.toLowerCase()) {
-    case 'help':
-    case '?':
-      return { kind: 'help' };
-    case 'new':
-    case 'clear':
-      return { kind: 'new' };
-    case 'model':
-      return { kind: 'model', id: rest[0] };
-    case 'usage':
-      return { kind: 'usage' };
-    case 'resume':
-    case 'continue':
-      return { kind: 'resume', target: rest[0] };
-    case 'compact':
-      return { kind: 'compact', focus: remainder };
-    case 'effort':
-      return { kind: 'effort', level: rest[0]?.toLowerCase() };
-    case 'status':
-      return { kind: 'status' };
-    case 'settings':
-    case 'config':
-      return { kind: 'settings', key: rest[0]?.toLowerCase(), value: rest.slice(1).join(' ').trim() || undefined };
-    case 'exit':
-    case 'quit':
-      return { kind: 'exit' };
-    default:
-      return { kind: 'unknown', name };
-  }
-}
+export { parseSlashCommand, SESSION_HELP, type SlashCommand } from '../lib/slash-commands.js';
 
 export type MentionResult = { attachments: ChatAttachments; skipped: string[] };
 
@@ -180,8 +131,6 @@ function parseSwitch(value: string, key: string): boolean {
   throw new Error(`Use on or off for ${key}.`);
 }
 
-export const SETTING_KEYS = ['model', 'effort', 'statusline', 'autosave'] as const;
-
 export type SettingChange =
   | { key: 'model'; value: string }
   | { key: 'effort'; value: ReasoningEffort | undefined }
@@ -226,6 +175,33 @@ export function formatSessionList(sessions: readonly SessionRecord[], now = Date
   });
 }
 
+function cutToWidth(text: string, width: number): string {
+  if (displayWidth(text) <= width) return text;
+  let cut = '';
+  for (const char of text) {
+    if (displayWidth(cut + char) > width - 1) break;
+    cut += char;
+  }
+  return `${cut}…`;
+}
+
+/** The menu under the prompt: the first suggestion highlighted, descriptions dimmed, every line within `columns`. */
+export function formatMenu(
+  suggestions: readonly { label: string; description?: string }[],
+  columns: number,
+  paint: Pick<Painter, 'cyan' | 'dim'>
+): string[] {
+  const labelWidth = Math.min(MENU_LABEL_WIDTH, Math.max(0, ...suggestions.map((item) => displayWidth(item.label))));
+  return suggestions.map((item, index) => {
+    const label = cutToWidth(item.label, Math.max(1, Math.min(labelWidth, columns - 2)));
+    const padded = label + ' '.repeat(Math.max(0, labelWidth - displayWidth(label)));
+    const room = columns - 2 - labelWidth - 2;
+    const description = item.description && room >= 8 ? cutToWidth(item.description, room) : '';
+    const shown = index === 0 ? paint.cyan(padded) : padded;
+    return `  ${shown}${description ? `  ${paint.dim(description)}` : ''}`;
+  });
+}
+
 /** The last reply of a resumed conversation (or its summary, after /compact), shortened to a few lines. */
 export function lastReplyPreview(session: SessionRecord, maxLines = 4): string | undefined {
   const last = [...session.messages].reverse().find((message) => message.role === 'assistant' && String(message.content).trim());
@@ -239,12 +215,13 @@ export function lastReplyPreview(session: SessionRecord, maxLines = 4): string |
   return lines.length > maxLines ? `${lines.slice(0, maxLines).join('\n')}\n...` : lines.join('\n');
 }
 
-function ask(rl: readline.Interface, prompt: string, signal?: AbortSignal): Promise<string> {
+function ask(rl: readline.Interface, prompt: string, signal?: AbortSignal, onSubmit?: () => void): Promise<string> {
   return new Promise((resolve, reject) => {
     const onClose = () => reject(new Error('Input ended'));
     rl.once('close', onClose);
     const done = (answer: string) => {
       rl.off('close', onClose);
+      onSubmit?.();
       resolve(answer);
     };
     if (signal) {
@@ -313,7 +290,25 @@ export async function runSession(options: SessionOptions): Promise<void> {
     if (!resumed) continueNote = 'No saved session in this folder yet; starting a new one.';
   }
 
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true, historySize: 200 });
+  let catalog: Model[] | undefined;
+  let recentSessions: SessionRecord[] | undefined;
+  const suggestionContext = () => ({
+    models: (catalog ?? [])
+      .filter((model) => model.model_spec?.capabilities?.supportsFunctionCalling !== false)
+      .map((model) => model.id),
+    get sessions() {
+      recentSessions ??= listSessions({ root: workspace.root }).slice(0, RESUME_LIST_LENGTH);
+      return recentSessions;
+    },
+  });
+
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+    terminal: true,
+    historySize: 200,
+    completer: (line: string) => completeSlashLine(line, suggestionContext()),
+  });
 
   let current: AbortController | undefined;
   let lastInterrupt = 0;
@@ -321,7 +316,6 @@ export async function runSession(options: SessionOptions): Promise<void> {
   const out = { filter: terminalFilter(process.stdout) };
 
   let limits: RateLimitSnapshot = {};
-  let catalog: Model[] | undefined;
   const keyHint = apiKeyHint(apiKey);
   const keySource = process.env.VENICE_API_KEY ? 'the VENICE_API_KEY environment variable' : '~/.venice/config.json';
 
@@ -369,6 +363,26 @@ export async function runSession(options: SessionOptions): Promise<void> {
     },
   });
   agent.effort = resumed ? resumed.effort : settings.effort;
+
+  let git: { branch?: string; dirty?: boolean } = {};
+  let gitReadAt = 0;
+  const paint = c as unknown as Painter;
+  const footer = new PromptFooter(rl, process.stdin, process.stdout, (typed, columns) => {
+    const lines = formatMenu(slashSuggestions(typed, suggestionContext()), columns, paint);
+    if (settings.statusline) {
+      lines.push(...formatStatusBar({
+        model: agent.model,
+        contextTokens: agent.contextTokens,
+        contextLimit: modelContext(modelInfo(agent.model)),
+        effort: agent.effort,
+        keyHint,
+        limits,
+        folder: path.basename(workspace.root),
+        ...git,
+      }, columns, paint));
+    }
+    return lines;
+  });
 
   let sessionId = resumed?.id ?? newSessionId();
   let createdAt = resumed?.createdAt ?? new Date().toISOString();
@@ -537,6 +551,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
     }
     if (rl.line.length > 0) {
       rl.write(null, { ctrl: true, name: 'u' });
+      footer.render();
       return;
     }
     const now = Date.now();
@@ -545,11 +560,13 @@ export async function runSession(options: SessionOptions): Promise<void> {
       return;
     }
     lastInterrupt = now;
+    footer.erase();
     process.stdout.write(c.dim('\n(Press Ctrl+C again or type /exit to quit)\n'));
     rl.prompt();
+    footer.render();
   });
 
-  console.log(`${c.bold('Venice')}  ${c.dim('folder')} ${terminalSafe(workspace.root)}  ${c.dim('model')} ${agent.model}`);
+  console.log(`${c.bold(commandName() === 'venice' ? 'Venice' : commandName())}  ${c.dim('folder')} ${terminalSafe(workspace.root)}  ${c.dim('model')} ${agent.model}`);
   console.log(c.dim('Type a message, /help for commands. Every file write asks for your approval.\n'));
   if (continueNote) console.log(c.dim(continueNote));
   if (resumed) {
@@ -559,19 +576,16 @@ export async function runSession(options: SessionOptions): Promise<void> {
   }
 
   for (;;) {
-    if (settings.statusline) {
-      console.log(c.dim(formatStatusLine({
-        model: agent.model,
-        contextTokens: agent.contextTokens,
-        contextLimit: modelContext(modelInfo(agent.model)),
-        effort: agent.effort,
-        keyHint,
-        limits,
-      }, process.stdout.columns || undefined)));
+    if (Date.now() - gitReadAt > GIT_INFO_TTL_MS) {
+      git = readGitInfo(workspace.root);
+      gitReadAt = Date.now();
     }
+    recentSessions = undefined;
     let line: string;
     try {
-      line = (await ask(rl, c.bold('> '))).trim();
+      const answer = ask(rl, c.bold('> '), undefined, () => footer.hideAfterSubmit());
+      footer.show();
+      line = (await answer).trim();
     } catch {
       break; // Ctrl+D or closed
     }
@@ -607,6 +621,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
       await agent.send(content, current.signal);
       process.stdout.write('\n\n');
       save();
+      gitReadAt = 0; // the reply may have changed files
     } catch (error) {
       if (writing) process.stdout.write('\n');
       if (error instanceof AgentCancelledError) console.log(c.dim('  (cancelled)\n'));
@@ -646,7 +661,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
           return;
         }
         if (found.root !== workspace.root) {
-          console.log(c.yellow(`That session belongs to ${terminalSafe(found.root)}. Open it with: venice --resume ${found.id}`));
+          console.log(c.yellow(`That session belongs to ${terminalSafe(found.root)}. Open it with: ${commandName()} --resume ${found.id}`));
           return;
         }
         save();
@@ -711,6 +726,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
     }
   }
 
+  footer.dispose();
   rl.close();
 }
 

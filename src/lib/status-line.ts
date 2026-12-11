@@ -3,6 +3,8 @@
  * balance and rate limits) and the account details behind /status.
  */
 
+import { execFileSync } from 'node:child_process';
+import { stripVTControlCharacters } from 'node:util';
 import { apiRequest } from './api.js';
 import type { ApiKeyRateLimits } from './account-api.js';
 import type { ReasoningEffort } from './structured-output.js';
@@ -63,6 +65,13 @@ export interface StatusInfo {
   effort?: ReasoningEffort;
   keyHint?: string;
   limits?: RateLimitSnapshot;
+  /** The session folder's name. */
+  folder?: string;
+  branch?: string;
+  /** Tracked files are modified. */
+  dirty?: boolean;
+  /** Seconds clock that picks the pet's frame; defaults to now. */
+  tick?: number;
 }
 
 export function contextPercent(used: number, limit: number | undefined): number | undefined {
@@ -70,37 +79,176 @@ export function contextPercent(used: number, limit: number | undefined): number 
   return Math.min(100, Math.round((used / limit) * 100));
 }
 
+/** Percent of a rate-limit window already used, from what is left. */
+export function usedPercent(remaining: number | undefined, limit: number | undefined): number | undefined {
+  if (remaining === undefined || limit === undefined || limit <= 0) return undefined;
+  return Math.max(0, Math.min(100, Math.round(((limit - remaining) / limit) * 100)));
+}
+
+function isWide(code: number): boolean {
+  return (code >= 0x1100 && code <= 0x115f) || (code >= 0x2e80 && code <= 0xa4cf) ||
+    (code >= 0xac00 && code <= 0xd7a3) || (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe30 && code <= 0xfe4f) || (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6) || (code >= 0x1f300 && code <= 0x1faff);
+}
+
+function isZeroWidth(code: number): boolean {
+  return (code >= 0x300 && code <= 0x36f) || (code >= 0x200b && code <= 0x200f) || code === 0xfe0f;
+}
+
+/** Terminal columns `text` takes: colors are free, emoji and CJK take two. */
+export function displayWidth(text: string): number {
+  let width = 0;
+  for (const char of stripVTControlCharacters(text)) {
+    const code = char.codePointAt(0)!;
+    if (isZeroWidth(code)) continue;
+    width += isWide(code) ? 2 : 1;
+  }
+  return width;
+}
+
+export type Tone = 'plain' | 'bold' | 'dim' | 'red' | 'yellow' | 'green' | 'cyan' | 'magenta';
+export type Painter = Record<Exclude<Tone, 'plain'>, (text: string) => string>;
+
+interface Part {
+  text: string;
+  tone: Tone;
+  /** Text before the part; left out for the first part. */
+  gap: string;
+}
+
+/** Drops parts from the end until the line fits `width`, then colors it. */
+function fitLine(parts: Part[], width: number | undefined, paint: Painter): string {
+  const kept = [...parts];
+  const plain = () => kept.map((part, index) => `${index === 0 ? '' : part.gap}${part.text}`).join('');
+  if (width !== undefined && width > 0) {
+    while (kept.length > 1 && displayWidth(plain()) > width) kept.pop();
+    if (displayWidth(plain()) > width) {
+      // One part left and still too wide: cut its text.
+      let cut = '';
+      for (const char of plain()) {
+        if (displayWidth(cut + char) > width - 1) break;
+        cut += char;
+      }
+      return `${cut}…`;
+    }
+  }
+  return kept.map((part, index) => {
+    const gap = index === 0 ? '' : paint.dim(part.gap);
+    return gap + (part.tone === 'plain' ? part.text : paint[part.tone](part.text));
+  }).join('');
+}
+
+const frame = (tick: number, frames: readonly string[]) => frames[((tick % frames.length) + frames.length) % frames.length];
+
+const STUNTS: readonly [Tone, readonly string[]][] = [
+  ['cyan', ['ʕ-ᴥ-ʔ z', 'ʕ-ᴥ-ʔ zz', 'ʕ-ᴥ-ʔ zzz', 'ʕ-ᴥ-ʔ 💤']],
+  ['cyan', ['ヽʕ•ᴥ•ʔ', 'ʕ•ᴥ•ʔﾉ', 'ヽʕ•ᴥ•ʔﾉ', 'ʕ•ᴥ•ʔ']],
+  ['cyan', ['ʕ•ᴥ•ʔ', 'ʕ•ᴥ•ʔﾉ', 'ʕ•ᴥ•ʔノﾞ', 'ʕ•ᴥ•ʔﾉ']],
+  ['cyan', ['ʕ•ᴥ•ʔ┳━┳', 'ʕ •ᴥ•ʔ┳━┳', 'ʕノ•ᴥ•ʔノ ︵┻━┻', '┬─┬ノʕ•ᴥ•ʔ']],
+  ['cyan', ['ʕ•ᴥ•ʔ', 'ʕ•ᴥ•ʔ✿', 'ʕ◕ᴥ◕ʔ✿', 'ʕ•ᴥ•ʔ❀']],
+  ['cyan', ['ʕ•ᴥ•ʔ☕', 'ʕ-ᴥ-ʔ☕', 'ʕ•ᴥ•ʔ♨', 'ʕ◕ᴥ◕ʔ☕']],
+  ['magenta', ['ʕ•ᴥ•ʔ✦', 'ʕ•ᴥ•ʔ✧', 'ʕ◕ᴥ◕ʔ✨', 'ʕ•ᴥ•ʔ✦']],
+  ['cyan', ['ʕっ•ᴥ•ʔっ', 'ʕっ◕ᴥ◕ʔっ', 'ʕっ•ᴥ•ʔっ♡', 'ʕ•ᴥ•ʔ']],
+  ['cyan', ['ʕ•ᴥ•ʔ', ' ʕ•ᴥ•ʔ', '  ʕ•ᴥ• ʔ?', ' ʕ◕ᴥ◕ʔ']],
+];
+
 /**
- * One line such as
- * `kimi-k3 · ctx 12.3k/256k (5%) · effort high · key …a1b2c3 · DIEM 4.21 · req 98/100`.
- * When `width` is given, the least important parts are dropped until it fits.
+ * The bear from avenoxstatusline: its mood shows context pressure and effort,
+ * and it plays a short stunt every ten seconds when nothing is wrong.
  */
-export function formatStatusLine(info: StatusInfo, width?: number): string {
+export function petFor(contextUsed: number | undefined, effort: ReasoningEffort | undefined, tick: number): { pet: string; tone: Tone } {
+  const ctx = contextUsed ?? 0;
+  if (ctx >= 90) return { tone: 'red', pet: frame(tick, ['ʕ⊙ᴥ⊙ʔ‼', 'ʕ☉ᴥ☉ʔ‼', 'ʕノ⊙ᴥ⊙ʔノ‼', 'ʕ⊙▱⊙ʔ‼']) };
+  if (ctx >= 75) return { tone: 'yellow', pet: frame(tick, ['ʕ•﹏•ʔ💦', 'ʕ°﹏°ʔ💦', 'ʕ-﹏-ʔ💦', 'ʕ•﹏•ʔ']) };
+  const phase = tick % 10;
+  if (phase < 4) {
+    const [tone, frames] = STUNTS[Math.floor(tick / 10) % STUNTS.length];
+    return { tone, pet: frame(phase, frames) };
+  }
+  if (effort === 'xhigh' || effort === 'max') return { tone: 'yellow', pet: frame(tick, ['ʕ•ᴥ•ʔ⚡', 'ʕ◣_◢ʔ⚡', 'ʕ•ᴥ•ʔ⚡', 'ʕ-ᴥ-ʔ⚡']) };
+  if (ctx >= 50) return { tone: 'cyan', pet: frame(tick, ['ʕ◔ᴥ◔ʔ', 'ʕ◔ᴥ◔ʔ', 'ʕ-ᴥ-ʔ', 'ʕ◑ᴥ◑ʔ', 'ʕ◔ᴥ◔ʔ', 'ʕ◔ᴥ◔ʔﾞ']) };
+  return { tone: 'cyan', pet: frame(tick, ['ʕ•ᴥ•ʔ', 'ʕ•ᴥ•ʔ', 'ʕ-ᴥ-ʔ', 'ʕ◕ᴥ◕ʔ', 'ʕ•ᴥ•ʔ', 'ʕ •ᴥ• ʔ', 'ʕ•ᴥ•ʔ', 'ʕᴥ•ʔ']) };
+}
+
+/** An 8-cell bar such as ▓▓▓░░░░░ for 40%. */
+export function contextBar(percent: number, cells = 8): string {
+  const filled = Math.max(0, Math.min(cells, Math.floor((percent * cells) / 100)));
+  return '▓'.repeat(filled) + '░'.repeat(cells - filled);
+}
+
+function contextTone(percent: number): Tone {
+  return percent >= 80 ? 'red' : percent >= 50 ? 'yellow' : 'green';
+}
+
+/**
+ * The two-line status bar under the prompt, after avenoxstatusline:
+ *
+ *   ʕ•ᴥ•ʔ  kimi-k3 · high   req 2% · DIEM 4.50
+ *   ▓▓░░░░░░ 21% 54k  ⎇ main*  ● junko  ⌂ …a1b2c3
+ *
+ * Parts that do not fit `width` are dropped from the end of each line.
+ */
+export function formatStatusBar(info: StatusInfo, width: number | undefined, paint: Painter): [string, string] {
   const percent = contextPercent(info.contextTokens, info.contextLimit);
-  const context = info.contextLimit
-    ? `ctx ${formatTokens(info.contextTokens)}/${formatTokens(info.contextLimit)} (${percent}%)`
-    : `ctx ${formatTokens(info.contextTokens)}`;
-
-  // Most important first; dropped from the end when the terminal is narrow.
-  const parts: string[] = [info.model, context, `effort ${info.effort ?? 'default'}`];
+  const { pet, tone } = petFor(percent, info.effort, info.tick ?? Math.floor(Date.now() / 1000));
   const limits = info.limits ?? {};
-  if (limits.remainingRequests !== undefined && limits.limitRequests !== undefined) {
-    parts.push(`req ${limits.remainingRequests}/${limits.limitRequests}`);
-  }
-  if (limits.balanceDiem !== undefined) parts.push(`DIEM ${limits.balanceDiem.toFixed(2)}`);
-  if (limits.balanceUsd !== undefined) parts.push(`$${limits.balanceUsd.toFixed(2)}`);
-  if (limits.remainingTokens !== undefined && limits.limitTokens !== undefined) {
-    parts.push(`tok ${formatTokens(limits.remainingTokens)}/${formatTokens(limits.limitTokens)}`);
-  }
-  if (info.keyHint) parts.push(`key ${info.keyHint}`);
 
-  let line = parts.join(' · ');
-  if (width === undefined || width <= 0) return line;
-  while (line.length > width && parts.length > 1) {
-    parts.pop();
-    line = parts.join(' · ');
+  const first: Part[] = [
+    { text: pet, tone, gap: '' },
+    { text: info.model, tone: 'bold', gap: '  ' },
+    { text: info.effort ?? 'default effort', tone: info.effort ? 'plain' : 'dim', gap: ' · ' },
+  ];
+  const right: Part[] = [];
+  const requests = usedPercent(limits.remainingRequests, limits.limitRequests);
+  if (requests !== undefined) right.push({ text: `req ${requests}%`, tone: requests >= 80 ? 'red' : 'plain', gap: ' · ' });
+  const tokens = usedPercent(limits.remainingTokens, limits.limitTokens);
+  if (tokens !== undefined) right.push({ text: `tok ${tokens}%`, tone: tokens >= 80 ? 'red' : 'plain', gap: ' · ' });
+  if (limits.balanceDiem !== undefined) right.push({ text: `DIEM ${limits.balanceDiem.toFixed(2)}`, tone: 'plain', gap: ' · ' });
+  if (limits.balanceUsd !== undefined) right.push({ text: `$${limits.balanceUsd.toFixed(2)}`, tone: 'plain', gap: ' · ' });
+  if (right.length > 0) right[0] = { ...right[0], gap: '   ' };
+
+  const second: Part[] = percent !== undefined
+    ? [
+        { text: contextBar(percent), tone: contextTone(percent), gap: '' },
+        { text: `${percent}%`, tone: contextTone(percent), gap: ' ' },
+        { text: formatTokens(info.contextTokens), tone: 'dim', gap: ' ' },
+      ]
+    : [{ text: `ctx ${formatTokens(info.contextTokens)}`, tone: 'plain', gap: '' }];
+  if (info.branch) {
+    const branch = info.branch.length > 24 ? `${info.branch.slice(0, 23)}…` : info.branch;
+    second.push({ text: `⎇ ${branch}${info.dirty ? '*' : ''}`, tone: info.dirty ? 'yellow' : 'plain', gap: '  ' });
   }
-  return line.length > width ? `${line.slice(0, Math.max(0, width - 1))}…` : line;
+  if (info.folder) second.push({ text: `● ${info.folder}`, tone: 'green', gap: '  ' });
+  if (info.keyHint) second.push({ text: `⌂ ${info.keyHint}`, tone: 'plain', gap: '  ' });
+
+  return [fitLine([...first, ...right], width, paint), fitLine(second, width, paint)];
+}
+
+/** The folder's git branch and whether tracked files changed; empty outside a repository. Never throws. */
+export function readGitInfo(dir: string): { branch?: string; dirty?: boolean } {
+  const git = (...args: string[]) => execFileSync('git', ['-C', dir, ...args], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    timeout: 1000,
+  }).trim();
+  let branch: string;
+  try {
+    branch = git('symbolic-ref', '--short', 'HEAD');
+  } catch {
+    try {
+      branch = git('rev-parse', '--short', 'HEAD');
+    } catch {
+      return {};
+    }
+  }
+  let dirty = false;
+  try {
+    dirty = git('status', '--porcelain', '--untracked-files=no').length > 0;
+  } catch {
+    // Without commits there is nothing tracked to compare.
+  }
+  return branch ? { branch, dirty } : {};
 }
 
 /** The rate limits that apply to `model`, such as ["50 RPM", "1M TPM"]; the account-wide ones when it has none of its own. */

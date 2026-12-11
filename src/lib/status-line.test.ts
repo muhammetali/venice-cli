@@ -1,13 +1,23 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import test from 'node:test';
 import {
   apiKeyHint,
   balancesOf,
+  contextBar,
   contextPercent,
-  formatStatusLine,
+  displayWidth,
+  formatStatusBar,
   formatTokens,
   limitsForModel,
   parseRateLimitHeaders,
+  petFor,
+  readGitInfo,
+  usedPercent,
+  type Painter,
 } from './status-line.js';
 import type { ApiKeyRateLimits } from './account-api.js';
 
@@ -52,33 +62,111 @@ test('contextPercent is capped and needs a known window', () => {
   assert.equal(contextPercent(10, undefined), undefined);
 });
 
-test('the status line shows model, context, effort, limits, balance and key', () => {
-  const line = formatStatusLine({
+const plainPaint: Painter = {
+  bold: (s) => s, dim: (s) => s, red: (s) => s, yellow: (s) => s, green: (s) => s, cyan: (s) => s, magenta: (s) => s,
+};
+const tagPaint: Painter = {
+  bold: (s) => `<b>${s}</b>`, dim: (s) => `<d>${s}</d>`, red: (s) => `<r>${s}</r>`, yellow: (s) => `<y>${s}</y>`,
+  green: (s) => `<g>${s}</g>`, cyan: (s) => `<c>${s}</c>`, magenta: (s) => `<m>${s}</m>`,
+};
+// A tick in the calm part of the ten-second cycle, so the pet shows its mood.
+const CALM = 15;
+
+test('the status bar has the pet, model, effort and limits, then the context bar, branch, folder and key', () => {
+  const [first, second] = formatStatusBar({
     model: 'kimi-k3',
-    contextTokens: 12_800,
+    contextTokens: 54_000,
     contextLimit: 256_000,
     effort: 'high',
     keyHint: '…a1b2c3',
-    limits: { remainingRequests: 98, limitRequests: 100, balanceDiem: 4.2109, balanceUsd: 12.5 },
-  });
-  assert.equal(line, 'kimi-k3 · ctx 13k/256k (5%) · effort high · req 98/100 · DIEM 4.21 · $12.50 · key …a1b2c3');
+    limits: { remainingRequests: 49, limitRequests: 50, balanceDiem: 4.5, balanceUsd: 1.2 },
+    folder: 'junko',
+    branch: 'main',
+    dirty: true,
+    tick: CALM,
+  }, undefined, plainPaint);
+  assert.equal(first, `${petFor(21, 'high', CALM).pet}  kimi-k3 · high   req 2% · DIEM 4.50 · $1.20`);
+  assert.equal(second, '▓░░░░░░░ 21% 54k  ⎇ main*  ● junko  ⌂ …a1b2c3');
 });
 
-test('the status line works before anything is known', () => {
-  assert.equal(formatStatusLine({ model: 'm', contextTokens: 40 }), 'm · ctx 40 · effort default');
+test('the context bar turns yellow at half and red at 80%', () => {
+  const at = (percent: number) => formatStatusBar({ model: 'm', contextTokens: percent * 1000, contextLimit: 100_000, tick: CALM }, undefined, tagPaint)[1];
+  assert.match(at(10), /^<g>░░░░░░░░<\/g>/);
+  assert.match(at(60), /^<y>▓▓▓▓░░░░<\/y>/);
+  assert.match(at(85), /^<r>▓▓▓▓▓▓░░<\/r>/);
 });
 
-test('a narrow terminal drops the least important parts first', () => {
+test('without a known context window the bar shows the token count', () => {
+  const [first, second] = formatStatusBar({ model: 'm', contextTokens: 1500, tick: CALM }, undefined, plainPaint);
+  assert.match(first, / m · default effort$/);
+  assert.equal(second, 'ctx 1.5k');
+});
+
+test('a narrow terminal drops the status bar parts from the end and never overflows', () => {
   const info = {
     model: 'kimi-k3',
     contextTokens: 1000,
     contextLimit: 128_000,
     keyHint: '…a1b2c3',
+    folder: 'a-project',
+    branch: 'main',
     limits: { balanceDiem: 1 },
+    tick: CALM,
   };
-  assert.equal(formatStatusLine(info, 45), 'kimi-k3 · ctx 1k/128k (1%) · effort default');
-  assert.equal(formatStatusLine(info, 30), 'kimi-k3 · ctx 1k/128k (1%)');
-  assert.equal(formatStatusLine({ model: 'a-very-long-model-name', contextTokens: 1 }, 10), 'a-very-lo…');
+  for (const width of [80, 40, 25, 12, 5]) {
+    for (const line of formatStatusBar(info, width, tagPaint)) {
+      assert.ok(displayWidth(line.replace(/<\/?[a-z]>/g, '')) <= width, `${width}: ${line}`);
+    }
+  }
+  const [, second] = formatStatusBar(info, 30, plainPaint);
+  assert.equal(second, '░░░░░░░░ 1% 1k  ⎇ main');
+});
+
+test('the pet panics near a full context, sweats past 75% and locks in at high effort', () => {
+  assert.equal(petFor(95, undefined, CALM).tone, 'red');
+  assert.equal(petFor(80, undefined, CALM).tone, 'yellow');
+  assert.match(petFor(10, 'max', CALM).pet, /⚡/);
+  assert.equal(petFor(10, undefined, CALM).tone, 'cyan');
+  // Its stunts take the first four seconds of every ten.
+  assert.notEqual(petFor(10, undefined, 0).pet, petFor(10, undefined, 1).pet);
+});
+
+test('contextBar fills eight cells', () => {
+  assert.equal(contextBar(0), '░░░░░░░░');
+  assert.equal(contextBar(50), '▓▓▓▓░░░░');
+  assert.equal(contextBar(100), '▓▓▓▓▓▓▓▓');
+  assert.equal(contextBar(250), '▓▓▓▓▓▓▓▓');
+});
+
+test('usedPercent turns what is left of a window into what is used', () => {
+  assert.equal(usedPercent(49, 50), 2);
+  assert.equal(usedPercent(0, 50), 100);
+  assert.equal(usedPercent(undefined, 50), undefined);
+  assert.equal(usedPercent(10, 0), undefined);
+});
+
+test('displayWidth ignores colors and counts emoji and CJK as two columns', () => {
+  assert.equal(displayWidth('abc'), 3);
+  assert.equal(displayWidth('\x1b[31mabc\x1b[0m'), 3);
+  assert.equal(displayWidth('ʕ•ᴥ•ʔ💦'), 7);
+  assert.equal(displayWidth('漢字'), 4);
+});
+
+test('readGitInfo reads the branch and modified tracked files, and is empty outside a repository', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'venice-git-'));
+  try {
+    assert.deepEqual(readGitInfo(dir), {});
+    const git = (...args: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { stdio: 'ignore' });
+    git('init', '-q', '-b', 'trunk');
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'one');
+    git('add', 'a.txt');
+    git('commit', '-q', '-m', 'first');
+    assert.deepEqual(readGitInfo(dir), { branch: 'trunk', dirty: false });
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'two');
+    assert.deepEqual(readGitInfo(dir), { branch: 'trunk', dirty: true });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 const rateLimits: ApiKeyRateLimits['rateLimits'] = [

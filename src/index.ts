@@ -35,6 +35,7 @@ import { chosenOutputFormat, formatError, formatJson, formatWarning, getChalk, r
 import { undeliveredWarnings } from './lib/warnings.js';
 import { runInterruptCleanups } from './lib/interrupt.js';
 import { getVersion, parseSkillName } from './lib/version.js';
+import { commandName, FORK_COMMAND, runSelfUpdate } from './lib/self-update.js';
 import type { OutputFormat } from './types/index.js';
 
 // Known once the command's options are parsed, so the errors a command doesn't
@@ -42,11 +43,14 @@ import type { OutputFormat } from './types/index.js';
 let errorFormat: OutputFormat | undefined;
 
 async function main() {
+  // The fork's own command updates itself from its git checkout, from any folder.
+  if (process.argv[2] === '--update') process.exit(runSelfUpdate());
+
   const program = new Command();
   const c = getChalk();
 
   program
-    .name('venice')
+    .name(commandName())
     .version(getVersion())
     .description(
       `${c.bold('Venice CLI')} — Privacy-first AI from the command line\n\n` +
@@ -54,6 +58,7 @@ async function main() {
       `All with Venice's privacy-preserving infrastructure.`
     )
     .option('--no-color', 'Disable colored output')
+    .option('--update', `Update ${FORK_COMMAND} from its git checkout (git pull, npm ci if needed, build)`)
     .option('--skill <name>', 'Name the agent skill running this command, sent to Venice as skill/<name> in the User-Agent')
     .hook('preAction', (thisCommand, actionCommand) => {
       // Handle global --no-color flag

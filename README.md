@@ -164,7 +164,15 @@ Apply this change? (y/n) y
   - `/exit` (`/quit`, Ctrl+D): quit.
 
   Ctrl+C cancels the current reply; press it twice on an empty line to quit.
-- A status line above the prompt shows the model, how full the context is, the effort, the requests left in the rate-limit window, the balance and the end of the API key. Turn it off with `/settings statusline off`.
+- Type `/` to open a menu of the commands under the prompt. It narrows as you type, also offers models, effort levels, settings and saved sessions after a command, and Tab completes the highlighted entry. A unique start of a name also runs it (`/res 2`).
+- A two-line status bar under the prompt, after [avenoxstatusline](https://github.com/muhammetali/avenoxstatusline), shows:
+
+  ```
+  ʕ•ᴥ•ʔ  kimi-k3 · high   req 2% · DIEM 4.50
+  ▓▓░░░░░░ 21% 54k  ⎇ main*  ● my-project  ⌂ …a1b2c3
+  ```
+
+  The first line has a bear whose mood follows context pressure and effort, the model, the effort, the share of the rate-limit window used and the balance. The second line has the context bar (green, then yellow from 50% and red from 80%), the git branch (`*` when tracked files changed), the folder and the end of the API key. Turn it off with `/settings statusline off`.
 - Conversations are saved after every reply in `~/.venice/sessions/`, readable only by you. Attachments are stored as placeholders such as `[image]`. `venice --continue` (`-c`) continues the folder's last session, and `venice --resume <id>` continues a specific one. Turn saving off with `/settings autosave off`.
 - Limits: files up to 256 KB are read and 1 MB written; one message may take up to 25 tool rounds.
 - The session needs a terminal. In scripts and pipes, `venice` alone prints the help as before.
