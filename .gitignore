@@ -37,3 +37,6 @@ coverage/
 
 # Local temporary artifacts
 tmp/
+
+# Local project notes (not for the repository)
+NOTLAR.md
