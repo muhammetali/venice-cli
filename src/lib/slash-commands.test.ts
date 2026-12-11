@@ -3,6 +3,8 @@ import test from 'node:test';
 import {
   completeSlashLine,
   MAX_SUGGESTIONS,
+  menuKey,
+  newMenuState,
   parseSlashCommand,
   resolveCommandName,
   SESSION_HELP,
@@ -16,9 +18,9 @@ const values = (line: string) => slashSuggestions(line, context).map((s) => s.va
 test('a lone / lists every command with its arguments and description', () => {
   const suggestions = slashSuggestions('/');
   assert.equal(suggestions.length, Math.min(SLASH_COMMANDS.length, MAX_SUGGESTIONS));
-  assert.deepEqual(suggestions[0], { value: '/help', label: '/help', description: 'Show the commands' });
+  assert.deepEqual(suggestions[0], { value: '/help', label: '/help', description: 'Show the commands', submit: true });
   const resume = slashSuggestions('/res')[0];
-  assert.deepEqual(resume, { value: '/resume ', label: '/resume [n|id]', description: "List this folder's saved sessions, or continue one" });
+  assert.deepEqual(resume, { value: '/resume ', label: '/resume [n|id]', description: "List this folder's saved sessions, or continue one", submit: true });
 });
 
 test('the command list narrows as the name is typed, aliases included', () => {
@@ -71,4 +73,86 @@ test('the help is built from the command list', () => {
   for (const command of SLASH_COMMANDS) assert.ok(SESSION_HELP.includes(`/${command.name}`), command.name);
   assert.match(SESSION_HELP, /alias \/clear/);
   assert.match(SESSION_HELP, /Type \/ to see the commands/);
+});
+
+const items = (line: string) => slashSuggestions(line, context);
+
+test('Up and Down move the highlight and wrap around', () => {
+  const state = newMenuState();
+  const list = items('/s'); // /status, /settings
+  assert.deepEqual(menuKey(state, { name: 'down' }, '/s', list), { type: 'redraw' });
+  assert.equal(state.selected, 1);
+  assert.equal(state.moved, true);
+  menuKey(state, { name: 'down' }, '/s', list);
+  assert.equal(state.selected, 0, 'wraps to the top');
+  menuKey(state, { name: 'up' }, '/s', list);
+  assert.equal(state.selected, 1, 'wraps to the bottom');
+});
+
+test('Enter after moving runs the highlighted command', () => {
+  const state = newMenuState();
+  menuKey(state, { name: 'down' }, '/', items('/'));
+  assert.deepEqual(menuKey(state, { name: 'return' }, '/', items('/')), { type: 'submit', line: '/new' });
+  assert.deepEqual(state, newMenuState(), 'the highlight resets');
+});
+
+test('Enter on a command name typed in part takes the highlighted one', () => {
+  assert.deepEqual(menuKey(newMenuState(), { name: 'return' }, '/s', items('/s')), { type: 'submit', line: '/status' });
+  assert.deepEqual(menuKey(newMenuState(), { name: 'return' }, '/re', items('/re')), { type: 'submit', line: '/resume' });
+});
+
+test('Enter on a full command or untouched values is left to readline', () => {
+  assert.deepEqual(menuKey(newMenuState(), { name: 'return' }, '/resume', items('/resume')), { type: 'pass' });
+  assert.deepEqual(menuKey(newMenuState(), { name: 'return' }, '/model kimi', items('/model kimi')), { type: 'pass' });
+  assert.deepEqual(menuKey(newMenuState(), { name: 'return' }, 'hello', items('hello')), { type: 'pass' });
+});
+
+test('a chosen value is submitted, a setting name is filled in to finish', () => {
+  const models = newMenuState();
+  menuKey(models, { name: 'down' }, '/model kimi', items('/model kimi'));
+  assert.deepEqual(menuKey(models, { name: 'return' }, '/model kimi', items('/model kimi')), { type: 'submit', line: '/model kimi-k2' });
+
+  const settings = newMenuState();
+  menuKey(settings, { name: 'down' }, '/settings ', items('/settings '));
+  assert.deepEqual(menuKey(settings, { name: 'return' }, '/settings ', items('/settings ')), { type: 'fill', line: '/settings effort ' });
+});
+
+test('Tab fills in the highlighted entry without submitting', () => {
+  const state = newMenuState();
+  menuKey(state, { name: 'down' }, '/s', items('/s'));
+  assert.deepEqual(menuKey(state, { name: 'tab' }, '/s', items('/s')), { type: 'fill', line: '/settings ' });
+});
+
+test('Escape closes the menu until the line changes; then the arrows browse history again', () => {
+  const state = newMenuState();
+  assert.deepEqual(menuKey(state, { name: 'escape' }, '/s', items('/s')), { type: 'redraw' });
+  assert.equal(state.dismissed, true);
+  assert.deepEqual(menuKey(state, { name: 'up' }, '/s', items('/s')), { type: 'pass' }, 'history');
+  assert.equal(state.dismissed, false, 'any other key reopens it');
+});
+
+test('without suggestions every key goes to readline', () => {
+  for (const name of ['up', 'down', 'tab', 'return', 'escape']) {
+    assert.deepEqual(menuKey(newMenuState(), { name }, 'hello', []), { type: 'pass' }, name);
+  }
+});
+
+test('typing resets the highlight, and Ctrl combinations are never taken', () => {
+  const state = newMenuState();
+  menuKey(state, { name: 'down' }, '/', items('/'));
+  assert.deepEqual(menuKey(state, { name: 'r' }, '/', items('/')), { type: 'pass' });
+  assert.deepEqual(state, newMenuState());
+  assert.deepEqual(menuKey(newMenuState(), { name: 'up', ctrl: true }, '/', items('/')), { type: 'pass' });
+});
+
+test('once the arrows browse history, a recalled command does not capture them', () => {
+  const state = newMenuState();
+  assert.deepEqual(menuKey(state, { name: 'up' }, '', items('')), { type: 'pass' });
+  assert.equal(state.browsing, true);
+  // History recalled "/model kimi-k2", which opens the menu; Up keeps browsing.
+  assert.deepEqual(menuKey(state, { name: 'up' }, '/model kimi-k2', items('/model kimi-k2')), { type: 'pass' });
+  assert.deepEqual(menuKey(state, { name: 'down' }, '/model kimi-k2', items('/model kimi-k2')), { type: 'pass' });
+  // Typing hands the arrows back to the menu.
+  menuKey(state, { name: 'backspace' }, '/model kimi-k2', items('/model kimi-k2'));
+  assert.deepEqual(menuKey(state, { name: 'down' }, '/model kimi-k', items('/model kimi-k')), { type: 'redraw' });
 });

@@ -119,6 +119,11 @@ export interface Suggestion {
   /** What the menu shows, e.g. "/resume [n|id]". */
   label: string;
   description?: string;
+  /**
+   * Enter runs the line right away (a command, whose arguments are all
+   * optional, or a complete value); otherwise it is put in the line to finish.
+   */
+  submit: boolean;
 }
 
 export interface SuggestionContext {
@@ -135,7 +140,7 @@ function valueSuggestions(prefix: string, typed: string, values: readonly { valu
   const contains = lower
     ? values.filter((item) => !item.value.toLowerCase().startsWith(lower) && item.value.toLowerCase().includes(lower))
     : [];
-  return [...starts, ...contains].map((item) => ({ value: `${prefix}${item.value}`, label: item.value, description: item.description }));
+  return [...starts, ...contains].map((item) => ({ value: `${prefix}${item.value}`, label: item.value, description: item.description, submit: true }));
 }
 
 /**
@@ -158,6 +163,7 @@ export function slashSuggestions(line: string, context: SuggestionContext = {}):
         value: `/${command.name}${command.args ? ' ' : ''}`,
         label: `/${command.name}${command.args ? ` ${command.args}` : ''}`,
         description: command.description,
+        submit: true,
       }));
   }
 
@@ -175,7 +181,7 @@ export function slashSuggestions(line: string, context: SuggestionContext = {}):
   } else if (name === 'settings') {
     if (words.length === 1) {
       result = valueSuggestions(`/${typed} `, words[0], SETTING_KEYS.map((key) => ({ value: key, description: SETTING_DESCRIPTIONS[key] })))
-        .map((suggestion) => ({ ...suggestion, value: `${suggestion.value} ` }));
+        .map((suggestion) => ({ ...suggestion, value: `${suggestion.value} `, submit: false }));
     } else if (words.length === 2) {
       const key = words[0].toLowerCase();
       const values = key === 'model' ? models : key === 'effort' ? efforts : key === 'statusline' || key === 'autosave' ? switches : [];
@@ -185,10 +191,92 @@ export function slashSuggestions(line: string, context: SuggestionContext = {}):
   return result.slice(0, MAX_SUGGESTIONS);
 }
 
+/** Which menu entry is highlighted, and whether the menu was dismissed with Escape. */
+export interface MenuState {
+  selected: number;
+  /** The highlight was moved with the arrow keys. */
+  moved: boolean;
+  dismissed: boolean;
+  /** The arrows are browsing history; they keep doing so until another key is pressed. */
+  browsing: boolean;
+}
+
+export function newMenuState(): MenuState {
+  return { selected: 0, moved: false, dismissed: false, browsing: false };
+}
+
+export interface MenuKey {
+  name?: string;
+  ctrl?: boolean;
+  meta?: boolean;
+  shift?: boolean;
+}
+
+/** What to do with a key while the menu may be open. */
+export type MenuAction =
+  /** Not for the menu: readline handles it (typing, history, Ctrl+C...). */
+  | { type: 'pass' }
+  /** The menu changed (highlight or dismissed); the key is used up. */
+  | { type: 'redraw' }
+  /** Put this text in the line and keep editing. */
+  | { type: 'fill'; line: string }
+  /** Put this text in the line and submit it. */
+  | { type: 'submit'; line: string };
+
+/** A command name typed only in part, such as "/re", which Enter completes to the highlighted command. */
+function isPartialCommandName(line: string): boolean {
+  const match = /^\/(\S+)$/.exec(line);
+  if (!match) return false;
+  const name = match[1].toLowerCase();
+  return !SLASH_COMMANDS.some((command) => command.name === name || command.aliases?.includes(name));
+}
+
 /**
- * readline's completer: Tab replaces the line with the first suggestion, the
- * one the menu highlights. It never returns several, so readline does not
- * print its own list under the menu.
+ * The menu's key handling. Up and Down move the highlight (wrapping around),
+ * Tab fills in the highlighted entry, Enter takes it (after the highlight was
+ * moved, or while a command name is typed only in part) and Escape closes the
+ * menu until the line changes. Every other key goes to readline and resets
+ * the highlight, since the list follows the line. Once the arrows browse
+ * history (the menu was closed), they keep browsing it even when a recalled
+ * line opens the menu, until another key is pressed. Updates `state`.
+ */
+export function menuKey(state: MenuState, key: MenuKey, line: string, items: readonly Suggestion[]): MenuAction {
+  const open = items.length > 0 && !state.dismissed;
+  const plain = !key.ctrl && !key.meta;
+  const arrow = plain && (key.name === 'up' || key.name === 'down');
+  if (arrow && (!open || state.browsing)) {
+    Object.assign(state, newMenuState(), { browsing: true });
+    return { type: 'pass' };
+  }
+  if (open && arrow) {
+    const count = items.length;
+    const current = Math.min(state.selected, count - 1);
+    state.selected = key.name === 'down' ? (current + 1) % count : (current - 1 + count) % count;
+    state.moved = true;
+    return { type: 'redraw' };
+  }
+  if (open && plain && key.name === 'tab') {
+    const item = items[Math.min(state.selected, items.length - 1)];
+    Object.assign(state, newMenuState());
+    return { type: 'fill', line: item.value };
+  }
+  if (open && plain && key.name === 'return' && (state.moved || isPartialCommandName(line))) {
+    const item = items[Math.min(state.selected, items.length - 1)];
+    Object.assign(state, newMenuState());
+    return item.submit ? { type: 'submit', line: item.value.trimEnd() } : { type: 'fill', line: item.value };
+  }
+  if (open && key.name === 'escape') {
+    state.dismissed = true;
+    return { type: 'redraw' };
+  }
+  Object.assign(state, newMenuState());
+  return { type: 'pass' };
+}
+
+/**
+ * readline's completer, for Tab when the menu is closed: it fills in the
+ * first suggestion and never returns several, so readline does not print its
+ * own list under the menu.
  */
 export function completeSlashLine(line: string, context: SuggestionContext = {}): [string[], string] {
   const [first] = slashSuggestions(line, context);

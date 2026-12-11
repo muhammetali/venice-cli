@@ -5,6 +5,7 @@ import test from 'node:test';
 import {
   argvWithDefaultCommand,
   collectMentions,
+  formatMenu,
   formatSessionList,
   lastReplyPreview,
   parseEffort,
@@ -170,4 +171,18 @@ test('after /compact the preview shows the summary instead of the acknowledgemen
     ],
   }));
   assert.equal(preview, `${COMPACT_SUMMARY_PREFIX}\n\nWe fixed the parser.`);
+});
+
+test('formatMenu marks the highlighted entry and keeps every line within the width', () => {
+  const paint = { cyan: (t: string) => `<${t}>`, dim: (t: string) => t };
+  const menu = [
+    { label: '/status', description: 'Model, context, API key, balance and rate limits' },
+    { label: '/settings [key value]', description: 'Show or change saved settings' },
+  ];
+  assert.deepEqual(formatMenu(menu, 80, paint, 1), [
+    '  /status                Model, context, API key, balance and rate limits',
+    '<❯ ></settings [key value]>  Show or change saved settings',
+  ]);
+  for (const line of formatMenu(menu, 30, { cyan: (t) => t, dim: (t) => t })) assert.ok(line.length <= 30, line);
+  assert.equal(formatMenu(menu, 80, paint, 9)[1].startsWith('<❯ >'), true, 'an out-of-range highlight sticks to the last entry');
 });

@@ -31,7 +31,8 @@ import {
   type SessionSettings,
 } from '../lib/session-store.js';
 import { PromptFooter } from '../lib/prompt-footer.js';
-import { commandName } from '../lib/self-update.js';
+import { commandName, FORK_COMMAND } from '../lib/self-update.js';
+import { readForkVersion } from '../lib/fork-version.js';
 import {
   apiKeyHint,
   balancesOf,
@@ -46,12 +47,16 @@ import {
   type Painter,
   type RateLimitSnapshot,
 } from '../lib/status-line.js';
+import { PassThrough } from 'node:stream';
 import {
   completeSlashLine,
+  menuKey,
+  newMenuState,
   parseSlashCommand,
   SESSION_HELP,
   SETTING_KEYS,
   slashSuggestions,
+  type MenuKey,
   type SlashCommand,
 } from '../lib/slash-commands.js';
 import { REASONING_EFFORTS, type ReasoningEffort } from '../lib/structured-output.js';
@@ -189,7 +194,8 @@ function cutToWidth(text: string, width: number): string {
 export function formatMenu(
   suggestions: readonly { label: string; description?: string }[],
   columns: number,
-  paint: Pick<Painter, 'cyan' | 'dim'>
+  paint: Pick<Painter, 'cyan' | 'dim'>,
+  selected = 0
 ): string[] {
   const labelWidth = Math.min(MENU_LABEL_WIDTH, Math.max(0, ...suggestions.map((item) => displayWidth(item.label))));
   return suggestions.map((item, index) => {
@@ -197,8 +203,9 @@ export function formatMenu(
     const padded = label + ' '.repeat(Math.max(0, labelWidth - displayWidth(label)));
     const room = columns - 2 - labelWidth - 2;
     const description = item.description && room >= 8 ? cutToWidth(item.description, room) : '';
-    const shown = index === 0 ? paint.cyan(padded) : padded;
-    return `  ${shown}${description ? `  ${paint.dim(description)}` : ''}`;
+    const highlighted = index === Math.min(selected, suggestions.length - 1);
+    const shown = highlighted ? paint.cyan(padded) : padded;
+    return `${highlighted ? paint.cyan('❯ ') : '  '}${shown}${description ? `  ${paint.dim(description)}` : ''}`;
   });
 }
 
@@ -302,13 +309,39 @@ export async function runSession(options: SessionOptions): Promise<void> {
     },
   });
 
+  // Keys reach readline through this stream, so the menu can take Up, Down,
+  // Tab, Enter and Escape for itself while it is open.
+  const keys = new PassThrough({ encoding: 'utf8' });
   const rl = readline.createInterface({
-    input: process.stdin,
+    input: keys,
     output: process.stdout,
     terminal: true,
     historySize: 200,
     completer: (line: string) => completeSlashLine(line, suggestionContext()),
   });
+  const menu = newMenuState();
+  let menuActive = false;
+  readline.emitKeypressEvents(process.stdin);
+  if (process.stdin.isTTY) process.stdin.setRawMode(true);
+  const onStdinKey = (text: string | undefined, key: MenuKey & { sequence?: string } | undefined) => {
+    const sequence = key?.sequence ?? text;
+    if (sequence === undefined) return;
+    const items = menuActive ? slashSuggestions(rl.line, suggestionContext()) : [];
+    const action = menuActive ? menuKey(menu, key ?? {}, rl.line, items) : { type: 'pass' as const };
+    if (action.type === 'pass') {
+      keys.write(sequence);
+      return;
+    }
+    if (action.type === 'fill' || action.type === 'submit') {
+      rl.write(null, { ctrl: true, name: 'e' });
+      rl.write(null, { ctrl: true, name: 'u' });
+      rl.write(action.line);
+    }
+    if (action.type === 'submit') rl.write(null, { name: 'return' });
+    else footer.render();
+  };
+  process.stdin.on('keypress', onStdinKey);
+  process.stdin.resume();
 
   let current: AbortController | undefined;
   let lastInterrupt = 0;
@@ -367,8 +400,8 @@ export async function runSession(options: SessionOptions): Promise<void> {
   let git: { branch?: string; dirty?: boolean } = {};
   let gitReadAt = 0;
   const paint = c as unknown as Painter;
-  const footer = new PromptFooter(rl, process.stdin, process.stdout, (typed, columns) => {
-    const lines = formatMenu(slashSuggestions(typed, suggestionContext()), columns, paint);
+  const footer = new PromptFooter(rl, keys as unknown as NodeJS.ReadStream, process.stdout, (typed, columns) => {
+    const lines = menu.dismissed ? [] : formatMenu(slashSuggestions(typed, suggestionContext()), columns, paint, menu.selected);
     if (settings.statusline) {
       lines.push(...formatStatusBar({
         model: agent.model,
@@ -566,7 +599,9 @@ export async function runSession(options: SessionOptions): Promise<void> {
     footer.render();
   });
 
-  console.log(`${c.bold(commandName() === 'venice' ? 'Venice' : commandName())}  ${c.dim('folder')} ${terminalSafe(workspace.root)}  ${c.dim('model')} ${agent.model}`);
+  const fork = commandName() === FORK_COMMAND ? await readForkVersion() : undefined;
+  const banner = fork ? `${c.bold(FORK_COMMAND)} ${c.dim(fork.version)}` : c.bold('Venice');
+  console.log(`${banner}  ${c.dim('folder')} ${terminalSafe(workspace.root)}  ${c.dim('model')} ${agent.model}`);
   console.log(c.dim('Type a message, /help for commands. Every file write asks for your approval.\n'));
   if (continueNote) console.log(c.dim(continueNote));
   if (resumed) {
@@ -583,10 +618,16 @@ export async function runSession(options: SessionOptions): Promise<void> {
     recentSessions = undefined;
     let line: string;
     try {
-      const answer = ask(rl, c.bold('> '), undefined, () => footer.hideAfterSubmit());
+      const answer = ask(rl, c.bold('> '), undefined, () => {
+        menuActive = false;
+        footer.hideAfterSubmit();
+      });
+      Object.assign(menu, newMenuState());
+      menuActive = true;
       footer.show();
       line = (await answer).trim();
     } catch {
+      menuActive = false;
       break; // Ctrl+D or closed
     }
     if (line === '') continue;
@@ -728,6 +769,9 @@ export async function runSession(options: SessionOptions): Promise<void> {
 
   footer.dispose();
   rl.close();
+  process.stdin.off('keypress', onStdinKey);
+  if (process.stdin.isTTY) process.stdin.setRawMode(false);
+  process.stdin.pause();
 }
 
 /**

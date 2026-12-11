@@ -36,6 +36,7 @@ import { undeliveredWarnings } from './lib/warnings.js';
 import { runInterruptCleanups } from './lib/interrupt.js';
 import { getVersion, parseSkillName } from './lib/version.js';
 import { commandName, FORK_COMMAND, runSelfUpdate } from './lib/self-update.js';
+import { formatForkVersion, readForkVersion } from './lib/fork-version.js';
 import type { OutputFormat } from './types/index.js';
 
 // Known once the command's options are parsed, so the errors a command doesn't
@@ -44,14 +45,15 @@ let errorFormat: OutputFormat | undefined;
 
 async function main() {
   // The fork's own command updates itself from its git checkout, from any folder.
-  if (process.argv[2] === '--update') process.exit(runSelfUpdate());
+  if (process.argv[2] === '--update') process.exit(await runSelfUpdate());
+  const fork = commandName() === FORK_COMMAND ? await readForkVersion() : undefined;
 
   const program = new Command();
   const c = getChalk();
 
   program
     .name(commandName())
-    .version(getVersion())
+    .version(fork ? formatForkVersion(fork, FORK_COMMAND) : getVersion())
     .description(
       `${c.bold('Venice CLI')} — Privacy-first AI from the command line\n\n` +
       `Chat with AI models, generate images, convert text to speech, and more.\n` +

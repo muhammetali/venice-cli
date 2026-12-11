@@ -164,7 +164,13 @@ Apply this change? (y/n) y
   - `/exit` (`/quit`, Ctrl+D): quit.
 
   Ctrl+C cancels the current reply; press it twice on an empty line to quit.
-- Type `/` to open a menu of the commands under the prompt. It narrows as you type, also offers models, effort levels, settings and saved sessions after a command, and Tab completes the highlighted entry. A unique start of a name also runs it (`/res 2`).
+- Type `/` to open a menu of the commands under the prompt. It narrows as you type, and after a command it offers models, effort levels, settings and saved sessions. Keys in the menu:
+  - ↑ and ↓ move the highlight.
+  - Enter runs the highlighted entry.
+  - Tab fills it in without running it.
+  - Esc closes the menu.
+
+  Once the arrows browse history, they keep browsing it. A unique start of a name also runs it (`/res 2`).
 - A two-line status bar under the prompt, after [avenoxstatusline](https://github.com/muhammetali/avenoxstatusline), shows:
 
   ```

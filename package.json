@@ -9,7 +9,7 @@
     "venice-mali": "dist/index.js"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/fork-version.mjs",
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
     "test": "npm run build && node scripts/run-tests.mjs",

@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { bumpBetween, readForkVersion, type ForkVersionInfo } from './fork-version.js';
 
 /** The name of this fork's own command. */
 export const FORK_COMMAND = 'venice-mali';
@@ -45,16 +46,26 @@ export interface UpdateIo {
   log: (line: string) => void;
   error: (line: string) => void;
   exists: (file: string) => boolean;
+  /** The version the current build wrote (read again after the new build). */
+  readVersion: () => Promise<ForkVersionInfo | undefined>;
 }
 
 const defaultIo: UpdateIo = {
   log: (line) => console.log(line),
   error: (line) => console.error(line),
   exists: (file) => fs.existsSync(file),
+  readVersion: () => readForkVersion(),
 };
 
-/** Updates the checkout at `root`; returns the exit code. */
-export function runSelfUpdate(root: string = checkoutRoot(), run: Runner = defaultRunner, io: UpdateIo = defaultIo): number {
+/** "venice-mali 1.3.0 → 1.4.0 (minor)", or the one version when it did not change. */
+export function describeVersionChange(before: ForkVersionInfo | undefined, after: ForkVersionInfo | undefined): string | undefined {
+  if (!after) return undefined;
+  if (!before || before.version === after.version) return `${FORK_COMMAND} ${after.version}`;
+  return `${FORK_COMMAND} ${before.version} → ${after.version} (${bumpBetween(before.version, after.version)})`;
+}
+
+/** Updates the checkout at `root`; resolves to the exit code. */
+export async function runSelfUpdate(root: string = checkoutRoot(), run: Runner = defaultRunner, io: UpdateIo = defaultIo): Promise<number> {
   if (!io.exists(path.join(root, '.git')) || !io.exists(path.join(root, 'package.json'))) {
     io.error(`${root} is not a git checkout of the CLI, so it cannot update itself.`);
     return 1;
@@ -66,6 +77,7 @@ export function runSelfUpdate(root: string = checkoutRoot(), run: Runner = defau
   const branch = git('rev-parse', '--abbrev-ref', 'HEAD').stdout || 'unknown branch';
   const before = head();
   const lockBefore = lock();
+  const versionBefore = await io.readVersion();
   io.log(`Updating ${root} (${branch})`);
   if (git('status', '--porcelain', '--untracked-files=no').stdout) {
     io.log('Note: the checkout has uncommitted changes; they are kept and built too.');
@@ -91,10 +103,11 @@ export function runSelfUpdate(root: string = checkoutRoot(), run: Runner = defau
     return 1;
   }
 
+  const version = describeVersionChange(versionBefore, await io.readVersion());
   if (before === after) {
-    io.log(`Already up to date at ${after}; rebuilt.`);
+    io.log(`Already up to date${version ? `: ${version}` : ''} at ${after}; rebuilt.`);
   } else {
-    io.log(`Updated ${before} → ${after}:`);
+    io.log(`Updated${version ? ` ${version},` : ''} ${before} → ${after}:`);
     const changes = git('log', '--oneline', '--no-decorate', '-n', '15', `${before}..${after}`).stdout;
     for (const line of changes.split('\n').filter(Boolean)) io.log(`  ${line}`);
   }
