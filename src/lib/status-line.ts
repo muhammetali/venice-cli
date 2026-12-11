@@ -175,17 +175,23 @@ export function petFor(contextUsed: number | undefined, effort: ReasoningEffort 
   return { tone: 'cyan', pet: frame(tick, ['ʕ•ᴥ•ʔ', 'ʕ•ᴥ•ʔ', 'ʕ-ᴥ-ʔ', 'ʕ◕ᴥ◕ʔ', 'ʕ•ᴥ•ʔ', 'ʕ •ᴥ• ʔ', 'ʕ•ᴥ•ʔ', 'ʕᴥ•ʔ']) };
 }
 
-/** An 8-cell bar such as ▓▓▓░░░░░ for 40%. */
+/**
+ * An 8-cell bar such as ▓▓▓▒░░░░ for 40%: full cells, then a half-filled one
+ * for the rest, so any use above zero shows.
+ */
 export function contextBar(percent: number, cells = 8): string {
-  const filled = Math.max(0, Math.min(cells, Math.floor((percent * cells) / 100)));
-  return '▓'.repeat(filled) + '░'.repeat(cells - filled);
+  const exact = Math.max(0, Math.min(cells, (percent * cells) / 100));
+  const filled = Math.floor(exact);
+  const partial = filled < cells && exact > filled ? 1 : 0;
+  return '▓'.repeat(filled) + '▒'.repeat(partial) + '░'.repeat(cells - filled - partial);
 }
 
-/** ask is quiet; auto-edit and plan stand out, because they change what a reply can do. */
-function modePart(mode: string): Part {
-  if (mode === 'auto-edit') return { text: '⏵⏵ auto-edit', tone: 'yellow', gap: ' · ' };
-  if (mode === 'plan') return { text: '⏸ plan', tone: 'magenta', gap: ' · ' };
-  return { text: mode, tone: 'dim', gap: ' · ' };
+/** The permission mode in its own colour, and the key that changes it. */
+function modeParts(mode: string): Part[] {
+  const hint: Part = { text: '(shift+tab)', tone: 'dim', gap: ' ' };
+  if (mode === 'auto-edit') return [{ text: '⏵⏵ auto-edit', tone: 'yellow', gap: ' · ' }, hint];
+  if (mode === 'plan') return [{ text: '⏸ plan', tone: 'magenta', gap: ' · ' }, hint];
+  return [{ text: `⏵ ${mode}`, tone: 'green', gap: ' · ' }, hint];
 }
 
 function contextTone(percent: number): Tone {
@@ -213,7 +219,7 @@ export function formatStatusBar(info: StatusInfo, width: number | undefined, pai
       ? { text: 'effort n/a', tone: 'dim', gap: ' · ' }
       : { text: effort ?? 'default effort', tone: effort ? 'plain' : 'dim', gap: ' · ' },
   ];
-  if (info.mode) first.push(modePart(info.mode));
+  if (info.mode) first.push(...modeParts(info.mode));
   const right: Part[] = [];
   const requests = usedPercent(limits.remainingRequests, limits.limitRequests);
   if (requests !== undefined) right.push({ text: `req ${requests}%`, tone: requests >= 80 ? 'red' : 'plain', gap: ' · ' });

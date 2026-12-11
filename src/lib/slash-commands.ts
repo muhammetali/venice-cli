@@ -163,8 +163,8 @@ export const MAX_SUGGESTIONS = 14;
 const MODE_VALUES = PERMISSION_MODES.map((value) => ({ value, description: PERMISSION_MODE_DESCRIPTIONS[value] }));
 const PERMISSION_OPTIONS = [
   { value: 'mode', description: 'Show or change the permission mode' },
-  { value: 'allow', description: 'allow write <pattern>: write there without asking' },
-  { value: 'deny', description: 'deny read|write <pattern>: keep the model out' },
+  { value: 'allow', description: 'allow write|run <pattern>: write or run without asking' },
+  { value: 'deny', description: 'deny read|write|run <pattern>: keep the model out' },
   { value: 'remove', description: 'remove <n>: remove a rule' },
 ];
 
@@ -222,7 +222,7 @@ export function slashSuggestions(line: string, context: SuggestionContext = {}):
     } else if (words.length === 2 && first === 'mode') {
       result = valueSuggestions(`/${typed} ${words[0]} `, words[1], MODE_VALUES);
     } else if (words.length === 2 && (first === 'allow' || first === 'deny')) {
-      const targets = first === 'allow' ? [{ value: 'write' }] : [{ value: 'read' }, { value: 'write' }];
+      const targets = first === 'allow' ? [{ value: 'write' }, { value: 'run' }] : [{ value: 'read' }, { value: 'write' }, { value: 'run' }];
       result = valueSuggestions(`/${typed} ${words[0]} `, words[1], targets)
         .map((suggestion) => ({ ...suggestion, value: `${suggestion.value} `, submit: false }));
     }

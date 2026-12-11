@@ -6,6 +6,7 @@
 
 import { chatCompletionStream } from './api.js';
 import type { PermissionMode } from './permissions.js';
+import { parseCommandRequest, RUN_COMMAND_TOOL, type CommandRequest } from './shell-command.js';
 import { reconstructStreamToolCalls, type StreamToolCallDelta } from './stream-tool-calls.js';
 import type { ReasoningEffort } from './structured-output.js';
 import {
@@ -17,12 +18,13 @@ import {
 } from './workspace.js';
 import { messageContentToText, type Message, type MessageContent } from '../types/index.js';
 
-/** The tools that change files; plan mode does not offer them. */
-export const WRITE_TOOLS: ReadonlySet<string> = new Set(['edit_file', 'write_file']);
+/** The tools that can change things (files, or anything a command does); plan mode does not offer them. */
+export const WRITE_TOOLS: ReadonlySet<string> = new Set(['edit_file', 'write_file', 'run_command']);
 
-/** The tools the model is offered in `mode`. */
-export function toolsForMode(mode: PermissionMode) {
-  return mode === 'plan' ? WORKSPACE_TOOLS.filter((tool) => !WRITE_TOOLS.has(tool.function.name)) : WORKSPACE_TOOLS;
+/** The tools the model is offered in `mode`; run_command only when the session can run commands. */
+export function toolsForMode(mode: PermissionMode, commands = false) {
+  const tools = commands ? [...WORKSPACE_TOOLS, RUN_COMMAND_TOOL] : WORKSPACE_TOOLS;
+  return mode === 'plan' ? tools.filter((tool) => !WRITE_TOOLS.has(tool.function.name)) : tools;
 }
 
 /** The tool event for a write tool a model called in plan mode anyway; its path is the tool's name. */
@@ -30,9 +32,9 @@ export const PLAN_BLOCKED_EVENT = 'plan_blocked';
 
 /** What the model is told when the permission mode changes. */
 export const MODE_NOTES: Record<PermissionMode, string> = {
-  ask: 'Permission mode: ask. The user approves each write.',
-  'auto-edit': 'Permission mode: auto-edit. Writes inside the folder are applied without asking, and the user can undo them. Still say which files you changed.',
-  plan: 'Permission mode: plan (read only). You can list and read files, but you cannot write; the write tools are not available. Investigate and propose a plan, and do not claim to have changed any file.',
+  ask: 'Permission mode: ask. The user approves each write and command.',
+  'auto-edit': 'Permission mode: auto-edit. Writes inside the folder are applied without asking, and the user can undo them; commands still need approval. Still say which files you changed.',
+  plan: 'Permission mode: plan (read only). You can list and read files, but you cannot write or run commands; those tools are not available. Investigate and propose a plan, and do not claim to have changed any file.',
 };
 
 /** Tool rounds allowed for one user message before the loop stops. */
@@ -80,14 +82,23 @@ export interface AgentHooks {
    * brings it back. Without the hook the effort is always sent.
    */
   supportsEffort?: (model: string) => boolean;
+  /**
+   * Runs a command the model asked for (after the session's approval) and
+   * returns the tool result. Without it the model is not offered run_command.
+   */
+  runCommand?: (request: CommandRequest, signal: AbortSignal | undefined) => Promise<string>;
 }
 
-export function agentSystemPrompt(root: string): string {
+export function agentSystemPrompt(root: string, commands = false): string {
   return [
     `You are an assistant working in the folder ${root} through the Venice CLI.`,
     'Use list_files and read_file to see files; never guess what a file contains.',
     'Read a file before changing it. Use edit_file for small changes and write_file for new files or full rewrites.',
-    'By default the user approves every write. If a write is declined or refused, do not retry it; ask what they want instead.',
+    ...(commands
+      ? ['Use run_command to run shell commands yourself (git, builds, tests, scripts); do not ask the user to run a command you can run.',
+          'Prefer the file tools for reading and changing files.']
+      : []),
+    `By default the user approves every write${commands ? ' and command' : ''}. If one is declined or refused, do not retry it; ask what they want instead.`,
     'The permission mode can change during the conversation; a [Session note] in the user message says so.',
     'Paths are relative to the folder. .env files, keys, credentials, .git and node_modules are not accessible;',
     'do not suggest ways around these limits, such as copying or renaming a blocked file.',
@@ -166,7 +177,7 @@ export class Agent {
     this.model = model;
     this.hooks = hooks;
     this.stream = stream;
-    this.messages = [{ role: 'system', content: agentSystemPrompt(workspace.root) }];
+    this.messages = [{ role: 'system', content: agentSystemPrompt(workspace.root, hooks.runCommand !== undefined) }];
   }
 
   get history(): readonly Message[] {
@@ -284,9 +295,14 @@ export class Agent {
           // A model may still call a tool it was not offered; plan mode holds anyway.
           const blocked = this.permissionMode === 'plan' && WRITE_TOOLS.has(call.function.name);
           if (blocked) this.hooks.onToolEvent?.({ tool: PLAN_BLOCKED_EVENT, path: call.function.name });
+          const runCommand = this.hooks.runCommand;
+          let request: CommandRequest | string | undefined;
+          if (!blocked && runCommand && call.function.name === RUN_COMMAND_TOOL.function.name) request = parseCommandRequest(call.function.arguments);
           const result = blocked
             ? `ERROR: ${call.function.name} is not available in plan mode (read only). Propose the change instead.`
-            : await executeWorkspaceTool(
+            : request !== undefined && runCommand
+              ? typeof request === 'string' ? request : await runCommand(request, signal)
+              : await executeWorkspaceTool(
             this.workspace,
             call.function.name,
             call.function.arguments,
@@ -309,7 +325,7 @@ export class Agent {
   private async streamRound(aborted: Promise<never> | undefined, messages: Message[], conversation: boolean) {
     const iterator = this.stream(messages, {
       model: this.model,
-      ...(conversation ? { tools: toolsForMode(this.permissionMode) } : {}),
+      ...(conversation ? { tools: toolsForMode(this.permissionMode, this.hooks.runCommand !== undefined) } : {}),
       venice_parameters: { strip_thinking_response: true },
       ...(this.sentEffort ? { reasoning_effort: this.sentEffort } : {}),
       ...(this.hooks.onResponseHeaders ? { onHeaders: this.hooks.onResponseHeaders } : {}),

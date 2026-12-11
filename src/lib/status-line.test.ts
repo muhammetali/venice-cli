@@ -86,14 +86,14 @@ test('the status bar has the pet, model, effort and limits, then the context bar
     tick: CALM,
   }, undefined, plainPaint);
   assert.equal(first, `${petFor(21, 'high', CALM).pet}  kimi-k3 · high   req 2% · DIEM 4.50 · $1.20`);
-  assert.equal(second, '▓░░░░░░░ 21% 54k  ⎇ main*  ● junko  ⌂ …a1b2c3');
+  assert.equal(second, '▓▒░░░░░░ 21% 54k  ⎇ main*  ● junko  ⌂ …a1b2c3');
 });
 
 test('the context bar turns yellow at half and red at 80%', () => {
   const at = (percent: number) => formatStatusBar({ model: 'm', contextTokens: percent * 1000, contextLimit: 100_000, tick: CALM }, undefined, tagPaint)[1];
-  assert.match(at(10), /^<g>░░░░░░░░<\/g>/);
-  assert.match(at(60), /^<y>▓▓▓▓░░░░<\/y>/);
-  assert.match(at(85), /^<r>▓▓▓▓▓▓░░<\/r>/);
+  assert.match(at(10), /^<g>▒░░░░░░░<\/g>/);
+  assert.match(at(60), /^<y>▓▓▓▓▒░░░<\/y>/);
+  assert.match(at(85), /^<r>▓▓▓▓▓▓▒░<\/r>/);
 });
 
 test('without a known context window the bar shows the token count', () => {
@@ -119,7 +119,7 @@ test('a narrow terminal drops the status bar parts from the end and never overfl
     }
   }
   const [, second] = formatStatusBar(info, 30, plainPaint);
-  assert.equal(second, '░░░░░░░░ 1% 1k  ⎇ main');
+  assert.equal(second, '▒░░░░░░░ 1% 1k  ⎇ main');
 });
 
 test('the pet panics near a full context, sweats past 75% and locks in at high effort', () => {
@@ -133,7 +133,11 @@ test('the pet panics near a full context, sweats past 75% and locks in at high e
 
 test('contextBar fills eight cells', () => {
   assert.equal(contextBar(0), '░░░░░░░░');
+  assert.equal(contextBar(1), '▒░░░░░░░', 'any use shows');
+  assert.equal(contextBar(12), '▒░░░░░░░');
+  assert.equal(contextBar(21), '▓▒░░░░░░');
   assert.equal(contextBar(50), '▓▓▓▓░░░░');
+  assert.equal(contextBar(99), '▓▓▓▓▓▓▓▒');
   assert.equal(contextBar(100), '▓▓▓▓▓▓▓▓');
   assert.equal(contextBar(250), '▓▓▓▓▓▓▓▓');
 });
@@ -188,11 +192,13 @@ test('balancesOf keeps only real numbers', () => {
 
 test('the status bar shows the permission mode after the effort', () => {
   const bar = (mode: string) => formatStatusBar({ model: 'm', contextTokens: 0, effort: 'high', mode, tick: CALM }, undefined, plainPaint)[0];
-  assert.match(bar('ask'), / · high · ask$/);
-  assert.match(bar('auto-edit'), / · high · ⏵⏵ auto-edit$/);
-  assert.match(bar('plan'), / · high · ⏸ plan$/);
-  const tagged = formatStatusBar({ model: 'm', contextTokens: 0, mode: 'auto-edit', tick: CALM }, undefined, tagPaint)[0];
-  assert.match(tagged, /<y>⏵⏵ auto-edit<\/y>/);
+  assert.match(bar('ask'), / · high · ⏵ ask \(shift\+tab\)$/);
+  assert.match(bar('auto-edit'), / · high · ⏵⏵ auto-edit \(shift\+tab\)$/);
+  assert.match(bar('plan'), / · high · ⏸ plan \(shift\+tab\)$/);
+  const tagged = (mode: string) => formatStatusBar({ model: 'm', contextTokens: 0, mode, tick: CALM }, undefined, tagPaint)[0];
+  assert.match(tagged('auto-edit'), /<y>⏵⏵ auto-edit<\/y>/);
+  assert.match(tagged('ask'), /<g>⏵ ask<\/g>/);
+  assert.match(tagged('plan'), /<m>⏸ plan<\/m>/);
 });
 
 test('a model without reasoning effort shows "effort n/a", and the pet ignores the effort', () => {

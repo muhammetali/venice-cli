@@ -98,3 +98,12 @@ export function finishedNote(job: ShellJob, result: ShellResult): string {
     output ? `Last output:\n${clipOutput(tailLines(output, 200), 8000)}` : 'No output.',
   ].join('\n');
 }
+
+/** The tool result of a command the model ran that went on in the background. */
+export function commandBackgroundResult(job: ShellJob, output: string): string {
+  const trimmed = output.trimEnd();
+  return [
+    `The command is still running in the background as job ${job.id}. You get its result with a later message when it ends; the user can see it with /jobs ${job.id} and stop it with /kill ${job.id}.`,
+    trimmed ? `Output so far:\n${clipOutput(trimmed)}` : 'No output so far.',
+  ].join('\n');
+}

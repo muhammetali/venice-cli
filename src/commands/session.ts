@@ -37,13 +37,16 @@ import {
   pasteInsertion,
   PasteStore,
 } from '../lib/paste.js';
-import { backgroundNote, finishedNote, formatJobs, ShellJobs, tailLines, type ShellJob } from '../lib/shell-jobs.js';
+import { backgroundNote, commandBackgroundResult, finishedNote, formatJobs, ShellJobs, tailLines, type ShellJob } from '../lib/shell-jobs.js';
 import {
   describeResult,
   parseShellLine,
   runShellCommand,
   shellNote,
   startShellCommand,
+  commandResult,
+  type CommandRequest,
+  type ShellResult,
   SudoDialog,
   TOUCH_ID_TIP,
   touchIdForSudo,
@@ -499,6 +502,16 @@ export async function runSession(options: SessionOptions): Promise<void> {
     .catch(() => {});
   const modelInfo = (id: string) => catalog?.find((model) => model.id === id);
 
+  /** Ends the reply being written (or the "thinking..." line) before something else is printed. */
+  const endReplyLine = () => {
+    if (writing) process.stdout.write('\n');
+    else {
+      readline.clearLine(process.stdout, 0);
+      readline.cursorTo(process.stdout, 0);
+    }
+    writing = false;
+  };
+
   const agent = new Agent(workspace, options.model ?? resumed?.model ?? getDefaultModel(), {
     onText: (chunk) => {
       if (!writing) {
@@ -513,18 +526,14 @@ export async function runSession(options: SessionOptions): Promise<void> {
       if (!writing) process.stdout.write(c.dim('  thinking...'));
     },
     onToolEvent: (event: WorkspaceToolEvent) => {
-      if (writing) process.stdout.write('\n');
-      else {
-        readline.clearLine(process.stdout, 0);
-        readline.cursorTo(process.stdout, 0);
-      }
-      writing = false;
+      endReplyLine();
       console.log(c.dim(`  ${TOOL_LABELS[event.tool] ?? event.tool} ${terminalSafe(event.path)}`));
     },
     onResponseHeaders: (headers) => {
       limits = { ...limits, ...parseRateLimitHeaders(headers) };
     },
     supportsEffort: (id) => effortSupport(modelInfo(id)) !== 'no',
+    runCommand: (request, signal) => runModelCommand(request, signal),
     confirm: async ({ path: file, isNew, diff }) => {
       const verdict = policy.decideWrite(file);
       if (verdict.decision === 'deny') {
@@ -789,7 +798,11 @@ export async function runSession(options: SessionOptions): Promise<void> {
         if (policy.allowedThisSession.size > 0) {
           console.log(c.dim(`Allowed for this session: ${[...policy.allowedThisSession].map((file) => terminalSafe(file)).join(', ')}`));
         }
-        console.log(c.dim('Blocked always: .env files, keys, credentials, .git, node_modules and paths outside the folder.'));
+        if (policy.commandsThisSession.size > 0) {
+          console.log(c.dim(`Commands allowed for this session: ${[...policy.commandsThisSession].map((line) => terminalSafe(line)).join(', ')}`));
+        }
+        console.log(c.dim('Blocked always for the file tools: .env files, keys, credentials, .git, node_modules and paths outside the folder.'));
+        console.log(c.dim('Commands ask unless a run rule allows every part of the line; sudo always asks.'));
         console.log(c.dim(PERMISSIONS_USAGE));
         return;
     }
@@ -815,7 +828,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
   let touchIdTipShown = false;
   const disposeSudoDialog = () => sudoDialog?.dispose();
   process.on('exit', disposeSudoDialog);
-  const runShell = async (shellCommand: string): Promise<string> => {
+  const ensureSudoDialog = () => {
     if (sudoDialog === null) {
       try {
         sudoDialog = SudoDialog.create();
@@ -823,20 +836,20 @@ export async function runSession(options: SessionOptions): Promise<void> {
         sudoDialog = undefined;
       }
     }
-    if (usesSudo(shellCommand) && process.platform === 'darwin' && sudoDialog && !touchIdTipShown && !touchIdForSudo()) {
-      touchIdTipShown = true;
-      console.log(c.dim(TOUCH_ID_TIP));
-    }
-    const filter = terminalFilter(process.stdout);
-    let lastChunk = '';
-    const show = (chunk: string) => {
-      lastChunk = chunk;
-      process.stdout.write(filter(chunk));
-    };
-    const env = sudoDialog ? sudoDialog.env() : process.env;
-    // sudo without a dialog has to ask in the terminal: hand the terminal over.
-    if (usesSudo(shellCommand) && !sudoDialog) return runInTerminal(shellCommand, env, show, () => lastChunk);
+    return sudoDialog;
+  };
 
+  /**
+   * Runs a command in its own process group with its output on screen until
+   * it ends, or until it goes to the background: Ctrl+B, `timeoutMs`, a shell
+   * that left something running, or `background` from the start.
+   */
+  const runJob = async (
+    shellCommand: string,
+    env: NodeJS.ProcessEnv,
+    show: (chunk: string) => void,
+    options: { timeoutMs?: number; background?: boolean } = {}
+  ): Promise<{ kind: 'done'; result: ShellResult } | { kind: 'background'; job: ShellJob }> => {
     let job: ShellJob | undefined;
     const handle = startShellCommand(shellCommand, {
       cwd: workspace.root,
@@ -852,6 +865,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
     const backgrounded = new Promise<'background'>((resolve) => {
       toBackground = () => resolve('background');
     });
+    if (options.background) toBackground();
     foreground = {
       // A second Ctrl+C does not ask.
       stop: () => handle.stop(stops++ === 0 ? 'SIGINT' : 'SIGKILL'),
@@ -861,26 +875,93 @@ export async function runSession(options: SessionOptions): Promise<void> {
     void handle.exited.then(() => setTimeout(() => {
       if (started.result === undefined) toBackground();
     }, LEFT_RUNNING_GRACE_MS));
+    const timer = options.timeoutMs ? setTimeout(toBackground, options.timeoutMs) : undefined;
     panel?.render();
     const outcome = await Promise.race([handle.done, backgrounded]);
+    if (timer) clearTimeout(timer);
     foreground = undefined;
     panel?.render();
-    if (lastChunk && !lastChunk.endsWith('\n')) process.stdout.write('\n');
+    if (outcome !== 'background') return { kind: 'done', result: outcome };
+    started.foreground = false;
+    console.log(c.dim(`  [${started.id}] runs in the background · /jobs ${started.id} shows its output · /kill ${started.id} stops it`));
+    void handle.done.then((result) => {
+      const line = `${(result.code === 0 ? c.dim : c.yellow)(`  [${started.id}] ended (${describeResult(result)}): ${terminalSafe(started.command)}`)}\n`;
+      if (panel) panel.print(line);
+      else process.stdout.write(line);
+      agent.note(finishedNote(started, result));
+    });
+    return { kind: 'background', job: started };
+  };
 
-    if (outcome === 'background') {
-      started.foreground = false;
-      console.log(c.dim(`  [${started.id}] runs in the background · /jobs ${started.id} shows its output · /kill ${started.id} stops it`));
-      void handle.done.then((result) => {
-        const line = `${(result.code === 0 ? c.dim : c.yellow)(`  [${started.id}] ended (${describeResult(result)}): ${terminalSafe(started.command)}`)}\n`;
-        if (panel) panel.print(line);
-        else process.stdout.write(line);
-        agent.note(finishedNote(started, result));
-      });
-      return backgroundNote(started, handle.output());
+  /** Output as it comes, colours kept but cleaned, remembering whether it ended mid-line. */
+  const outputWriter = () => {
+    const filter = terminalFilter(process.stdout);
+    let last = '';
+    return {
+      show: (chunk: string) => {
+        last = chunk;
+        process.stdout.write(filter(chunk));
+      },
+      last: () => last,
+      endLine: () => {
+        if (last && !last.endsWith('\n')) process.stdout.write('\n');
+      },
+    };
+  };
+
+  const runShell = async (shellCommand: string): Promise<string> => {
+    const dialog = ensureSudoDialog();
+    if (usesSudo(shellCommand) && process.platform === 'darwin' && dialog && !touchIdTipShown && !touchIdForSudo()) {
+      touchIdTipShown = true;
+      console.log(c.dim(TOUCH_ID_TIP));
     }
+    const writer = outputWriter();
+    const env = dialog ? dialog.env() : process.env;
+    // sudo without a dialog has to ask in the terminal: hand the terminal over.
+    if (usesSudo(shellCommand) && !dialog) return runInTerminal(shellCommand, env, writer.show, writer.last);
+
+    const outcome = await runJob(shellCommand, env, writer.show);
+    writer.endLine();
+    if (outcome.kind === 'background') return backgroundNote(outcome.job, outcome.job.handle.output());
     const later = settings.shellreply === false ? ' · the model reads this with your next message' : '';
-    console.log((outcome.code === 0 ? c.dim : c.yellow)(`  (${describeResult(outcome)}${later})`));
-    return shellNote(shellCommand, outcome);
+    console.log((outcome.result.code === 0 ? c.dim : c.yellow)(`  (${describeResult(outcome.result)}${later})`));
+    return shellNote(shellCommand, outcome.result);
+  };
+
+  /** A command the model asked for: the policy decides, or the user approves, then it runs like a !command. */
+  const runModelCommand = async (request: CommandRequest, signal: AbortSignal | undefined): Promise<string> => {
+    endReplyLine();
+    const line = request.command.trim().replace(/\s+/g, ' ');
+    console.log(`${c.bold('\nRun:')} ${terminalSafe(request.command)}${request.background ? c.dim(' (in the background)') : ''}`);
+    const verdict = policy.decideCommand(request.command);
+    if (verdict.decision === 'deny') {
+      console.log(c.yellow(`  Not run (${verdict.reason})`));
+      return `ERROR: the command was not run: ${verdict.reason}. Do not retry it.`;
+    }
+    if (verdict.decision === 'ask') {
+      const answer = (await question('Run this command? (y)es, (n)o, (a)lways this command in this session ', signal)).trim().toLowerCase();
+      if (answer === 'a' || answer === 'always') policy.commandsThisSession.add(line);
+      else if (answer !== 'y' && answer !== 'yes') {
+        console.log(c.red('  declined'));
+        return 'ERROR: the user declined to run this command. Do not retry it; ask what they want instead.';
+      }
+    } else {
+      console.log(c.green(`  allowed (${verdict.reason})`));
+    }
+    const dialog = ensureSudoDialog();
+    if (usesSudo(request.command) && !dialog) {
+      console.log(c.yellow('  sudo cannot ask for a password here'));
+      return 'ERROR: sudo cannot ask for the password in this session. Ask the user to run the command themselves with !command.';
+    }
+    const writer = outputWriter();
+    const outcome = await runJob(request.command, dialog ? dialog.env() : process.env, writer.show, {
+      timeoutMs: request.timeoutSeconds * 1000,
+      background: request.background,
+    });
+    writer.endLine();
+    if (outcome.kind === 'background') return commandBackgroundResult(outcome.job, outcome.job.handle.output());
+    console.log((outcome.result.code === 0 ? c.dim : c.yellow)(`  (${describeResult(outcome.result)})`));
+    return commandResult(outcome.result);
   };
 
   /** Runs a command that needs the terminal (sudo asking for a password there); it cannot go to the background. */

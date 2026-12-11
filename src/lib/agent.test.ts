@@ -354,3 +354,46 @@ test('the effort is kept but not sent while the model does not support it', asyn
   assert.deepEqual(efforts, [undefined, 'high']);
   assert.equal(agent.effort, 'high', 'the choice itself is never lost');
 });
+
+test('with a runCommand hook the model is offered run_command, and its calls go to the hook', async () => {
+  const sent: Message[][] = [];
+  const toolSets: string[][] = [];
+  const requests: unknown[] = [];
+  const rounds = [
+    toolCallChunks('r1', 'run_command', { command: 'git status', timeout_seconds: 9999 }),
+    toolCallChunks('r2', 'run_command', { command: '' }),
+    textChunks('Clean.'),
+  ];
+  const stream = (async function* (messages: Message[], opts: Parameters<ChatStream>[1]) {
+    sent.push(messages.map((m) => ({ ...m })));
+    toolSets.push(opts?.tools?.map((t) => t.function.name) ?? []);
+    yield* rounds.shift()!;
+  }) as unknown as ChatStream;
+  const agent = new Agent(workspace, 'm', {
+    confirm: async () => true,
+    runCommand: async (request) => {
+      requests.push(request);
+      return 'Exit code: 0\nOutput:\nnothing to commit';
+    },
+  }, stream);
+  assert.match(String(agent.history[0].content), /Use run_command to run shell commands yourself/);
+  assert.equal(await agent.send('status?'), 'Clean.');
+  assert.deepEqual(toolSets[0], ['list_files', 'read_file', 'edit_file', 'write_file', 'run_command']);
+  assert.deepEqual(requests, [{ command: 'git status', timeoutSeconds: 600, background: false }], 'the timeout is capped');
+  assert.match(String(sent[1].at(-1)!.content), /nothing to commit/);
+  assert.equal(sent[2].at(-1)!.content, 'ERROR: command is missing');
+
+  agent.permissionMode = 'plan';
+  rounds.push(toolCallChunks('r3', 'run_command', { command: 'rm -rf x' }), textChunks('ok'));
+  await agent.send('again');
+  assert.ok(!toolSets[3].includes('run_command'), 'plan mode does not offer it');
+  assert.equal(requests.length, 1, 'and refuses a call anyway');
+  assert.match(String(sent[4].at(-1)!.content), /not available in plan mode/);
+});
+
+test('without a runCommand hook there is no run_command and the prompt does not mention it', () => {
+  const agent = new Agent(workspace, 'm', { confirm: async () => true }, scripted([]));
+  assert.doesNotMatch(String(agent.history[0].content), /run_command/);
+  assert.equal(toolsForMode('ask', true).length, 5);
+  assert.equal(toolsForMode('plan', true).length, 2);
+});

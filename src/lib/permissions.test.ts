@@ -6,7 +6,10 @@ import test from 'node:test';
 import {
   formatRule,
   loadPermissionRules,
+  matchesCommand,
   matchesPattern,
+  needsElevation,
+  simpleCommands,
   nextPermissionMode,
   normalizePattern,
   parsePermissionMode,
@@ -86,7 +89,7 @@ test('parsePermissionsCommand reads every form and explains mistakes', () => {
   assert.deepEqual(parsePermissionsCommand('remove 2'), { kind: 'remove', index: 2 });
   assert.throws(() => parsePermissionsCommand('remove x'), /number/);
   assert.throws(() => parsePermissionsCommand('allow read src'), /already allowed/);
-  assert.throws(() => parsePermissionsCommand('allow exec src'), /read or write/);
+  assert.throws(() => parsePermissionsCommand('allow exec src'), /read, write or run/);
   assert.throws(() => parsePermissionsCommand('deny write'), /pattern/);
   assert.throws(() => parsePermissionsCommand('grant x'), /Unknown/);
   assert.equal(formatRule({ action: 'deny', target: 'read', pattern: '*.pem' }), 'deny read *.pem');
@@ -116,6 +119,69 @@ test('rules are saved per folder, privately, and broken entries are skipped', ()
     assert.deepEqual(loadPermissionRules('/a', base), [{ action: 'deny', target: 'write', pattern: 'keep' }]);
     fs.writeFileSync(file, '{ not json');
     assert.deepEqual(loadPermissionRules('/a', base), []);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('matchesCommand: * stands for anything, "git *" covers bare git, the rest is exact', () => {
+  assert.equal(matchesCommand('git status', 'git status'), true);
+  assert.equal(matchesCommand('git status', 'git status -s'), false);
+  assert.equal(matchesCommand('git *', 'git push origin main'), true);
+  assert.equal(matchesCommand('git *', 'git'), true);
+  assert.equal(matchesCommand('git *', 'gitk'), false);
+  assert.equal(matchesCommand('npm run *', 'npm test'), false);
+  assert.equal(matchesCommand('*.sh', 'deploy.sh'), true);
+  assert.equal(matchesCommand('a.b', 'axb'), false, 'other characters are literal');
+});
+
+test('simpleCommands splits at operators outside quotes and gives up on what a rule cannot judge', () => {
+  assert.deepEqual(simpleCommands('git add -A && git commit -m "a; b && c"'), ['git add -A', 'git commit -m "a; b && c"']);
+  assert.deepEqual(simpleCommands("ls | wc -l; echo 'x | y'"), ['ls', 'wc -l', "echo 'x | y'"]);
+  assert.deepEqual(simpleCommands('npm run dev &'), ['npm run dev']);
+  assert.deepEqual(simpleCommands('a || b\nc'), ['a', 'b', 'c']);
+  for (const line of ['echo $(rm -rf ~)', 'echo `id`', 'echo "$(id)"', 'ls > out', 'cat < in', '(cd x; ls)', 'echo "open', 'a && && b', '{ ls; }', 'echo ${HOME}']) {
+    assert.equal(simpleCommands(line), undefined, line);
+  }
+  assert.deepEqual(simpleCommands("echo '$(not run)'"), ["echo '$(not run)'"], 'single quotes keep it literal');
+});
+
+test('needsElevation spots sudo, doas, su and pkexec as commands', () => {
+  assert.equal(needsElevation('sudo ls'), true);
+  assert.equal(needsElevation('git pull && sudo make install'), true);
+  assert.equal(needsElevation('echo sudoku'), false);
+  assert.equal(needsElevation('git log --author=su'), false);
+});
+
+test('decideCommand: deny rules, plan, sudo, session answers, then allow rules for every part', () => {
+  const policy = new PermissionPolicy('ask', [
+    { action: 'allow', target: 'run', pattern: 'git *' },
+    { action: 'allow', target: 'run', pattern: 'npm test' },
+    { action: 'deny', target: 'run', pattern: 'git push *' },
+  ]);
+  assert.deepEqual(policy.decideCommand('git  status'), { decision: 'allow', reason: 'rule "allow run git *"' });
+  assert.deepEqual(policy.decideCommand('git add -A && npm test'), { decision: 'allow', reason: 'rule "allow run git *", rule "allow run npm test"' });
+  assert.equal(policy.decideCommand('git status && rm -rf build').decision, 'ask', 'every part must be allowed');
+  assert.equal(policy.decideCommand('git log > out.txt').decision, 'ask', 'a redirection is never allowed by a rule');
+  assert.equal(policy.decideCommand('git status && git push origin main').decision, 'deny', 'a denied part denies the line');
+  assert.equal(policy.decideCommand('sudo git status').decision, 'ask', 'sudo always asks');
+  assert.equal(policy.decideCommand('ls').decision, 'ask');
+  policy.commandsThisSession.add('ls');
+  assert.equal(policy.decideCommand(' ls ').decision, 'allow');
+  policy.mode = 'auto-edit';
+  assert.equal(policy.decideCommand('make').decision, 'ask', 'auto-edit does not cover commands');
+  policy.mode = 'plan';
+  assert.deepEqual(policy.decideCommand('git status'), { decision: 'deny', reason: 'the session is in plan mode (read only)' });
+});
+
+test('run rules parse, keep their spaces collapsed and are saved with the others', () => {
+  assert.deepEqual(parsePermissionsCommand('allow run git   status'), { kind: 'add', rule: { action: 'allow', target: 'run', pattern: 'git status' } });
+  assert.deepEqual(parsePermissionsCommand('deny run ../x'), { kind: 'add', rule: { action: 'deny', target: 'run', pattern: '../x' } }, 'commands are not paths');
+  assert.throws(() => parsePermissionsCommand('allow run'), /command pattern/);
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'venice-perms-run-'));
+  try {
+    savePermissionRules('/w', [{ action: 'allow', target: 'run', pattern: 'npm run *' }], base);
+    assert.deepEqual(loadPermissionRules('/w', base), [{ action: 'allow', target: 'run', pattern: 'npm run *' }]);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

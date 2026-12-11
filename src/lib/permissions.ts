@@ -20,9 +20,9 @@ export const PERMISSION_MODES = ['ask', 'auto-edit', 'plan'] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
 export const PERMISSION_MODE_DESCRIPTIONS: Record<PermissionMode, string> = {
-  ask: 'Every write shows a diff and asks for approval',
-  'auto-edit': 'Writes inside the folder are applied without asking (/undo reverts them)',
-  plan: 'Read only: the model can look at files and plan, but not write',
+  ask: 'Every write and command asks for approval',
+  'auto-edit': 'Writes inside the folder are applied without asking (/undo reverts them); commands still ask',
+  plan: 'Read only: the model can look at files and plan, but not write or run commands',
 };
 
 export function isPermissionMode(value: string): value is PermissionMode {
@@ -43,13 +43,89 @@ export function nextPermissionMode(mode: PermissionMode): PermissionMode {
 }
 
 export type RuleAction = 'allow' | 'deny';
-export type RuleTarget = 'read' | 'write';
+export type RuleTarget = 'read' | 'write' | 'run';
 
 export interface PermissionRule {
   action: RuleAction;
   target: RuleTarget;
-  /** A path pattern relative to the folder, such as src/**, *.md or docs/private. */
+  /**
+   * For read and write: a path pattern relative to the folder, such as
+   * src/**, *.md or docs/private. For run: a command, where * stands for
+   * anything, such as "git status" or "git *".
+   */
   pattern: string;
+}
+
+/** A command pattern cleaned up for storage: spaces collapsed. */
+export function normalizeCommandPattern(pattern: string): string {
+  const value = pattern.trim().replace(/\s+/g, ' ');
+  if (value === '' || value.includes('\0')) throw new Error('Give a command pattern, e.g. git status or "npm run *"');
+  return value;
+}
+
+/** Whether `command` (spaces collapsed) matches a run pattern; * stands for anything, the rest must match exactly. */
+export function matchesCommand(pattern: string, command: string): boolean {
+  const source = pattern.split('*').map(escapeRegExp).join('.*');
+  // "git *" also covers a bare "git".
+  const regexp = new RegExp(`^${source.replace(/ \.\*$/, '(?: .*)?')}$`);
+  return regexp.test(command);
+}
+
+/**
+ * The simple commands of a command line, split at ;, &&, ||, |, & and new
+ * lines outside quotes, or undefined when the line has something a pattern
+ * cannot judge: command substitution, redirection, subshells or an open
+ * quote. Rules only allow lines they can judge; anything else is asked.
+ */
+export function simpleCommands(command: string): string[] | undefined {
+  const parts: string[] = [];
+  let current = '';
+  let quote: "'" | '"' | undefined;
+  for (let index = 0; index < command.length; index++) {
+    const char = command[index];
+    const next = command[index + 1];
+    if (quote === "'") {
+      if (char === "'") quote = undefined;
+      current += char;
+      continue;
+    }
+    if (char === '\\') {
+      if (next === undefined) return undefined;
+      current += char + next;
+      index++;
+      continue;
+    }
+    if (char === '`' || (char === '$' && (next === '(' || next === '{'))) return undefined;
+    if (quote === '"') {
+      if (char === '"') quote = undefined;
+      current += char;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if ('<>(){}'.includes(char)) return undefined;
+    if (char === ';' || char === '|' || char === '&' || char === '\n') {
+      parts.push(current);
+      current = '';
+      if ((char === '|' || char === '&') && next === char) index++;
+      continue;
+    }
+    current += char;
+  }
+  if (quote) return undefined;
+  parts.push(current);
+  const cleaned = parts.map((part) => part.trim().replace(/\s+/g, ' '));
+  // A trailing & (background) leaves an empty last part; any other empty part is a syntax error.
+  if (cleaned.length > 1 && cleaned[cleaned.length - 1] === '' && /&\s*$/.test(command) && !/&&\s*$/.test(command)) cleaned.pop();
+  return cleaned.every((part) => part !== '') ? cleaned : undefined;
+}
+
+/** sudo, doas and su always ask, whatever the rules say. */
+export function needsElevation(command: string): boolean {
+  return /(^|[\s;&|(`])(sudo|doas|su|pkexec)(\s|$)/.test(command);
 }
 
 export function formatRule(rule: PermissionRule): string {
@@ -138,6 +214,8 @@ export class PermissionPolicy {
   rules: PermissionRule[];
   /** Files answered "always" at the approval prompt, for this session only. */
   readonly allowedThisSession = new Set<string>();
+  /** Commands answered "always" at the approval prompt, for this session only. */
+  readonly commandsThisSession = new Set<string>();
 
   constructor(mode: PermissionMode = 'ask', rules: PermissionRule[] = []) {
     this.mode = mode;
@@ -168,6 +246,33 @@ export class PermissionPolicy {
     if (this.allowedThisSession.has(rel)) return { decision: 'allow', reason: 'allowed for this session' };
     return { decision: 'ask' };
   }
+
+  /**
+   * Whether the model may run `command`. Deny rules win (any part of the
+   * line), then plan mode; sudo always asks; allow rules apply only when
+   * every part of the line matches one; then the session's "always"
+   * answers. auto-edit does not cover commands.
+   */
+  decideCommand(command: string): WriteDecision {
+    const line = command.trim().replace(/\s+/g, ' ');
+    const parts = simpleCommands(line) ?? [];
+    const denied = this.rules.find((rule) => rule.action === 'deny' && rule.target === 'run'
+      && (matchesCommand(rule.pattern, line) || parts.some((part) => matchesCommand(rule.pattern, part))));
+    if (denied) return { decision: 'deny', reason: `blocked by the permission rule "${formatRule(denied)}"` };
+    if (this.mode === 'plan') return { decision: 'deny', reason: 'the session is in plan mode (read only)' };
+    if (needsElevation(line)) return { decision: 'ask' };
+    if (this.commandsThisSession.has(line)) return { decision: 'allow', reason: 'allowed for this session' };
+    if (parts.length > 0) {
+      const used: PermissionRule[] = [];
+      for (const part of parts) {
+        const rule = this.rules.find((candidate) => candidate.action === 'allow' && candidate.target === 'run' && matchesCommand(candidate.pattern, part));
+        if (!rule) return { decision: 'ask' };
+        if (!used.includes(rule)) used.push(rule);
+      }
+      return { decision: 'allow', reason: used.map((rule) => `rule "${formatRule(rule)}"`).join(', ') };
+    }
+    return { decision: 'ask' };
+  }
 }
 
 export type PermissionsCommand =
@@ -182,6 +287,8 @@ export const PERMISSIONS_USAGE = [
   '/permissions allow write <pattern>   write without asking, e.g. src/**',
   '/permissions deny write <pattern>    never write there',
   '/permissions deny read <pattern>     hide from the model entirely',
+  '/permissions allow run <command>     run without asking, e.g. git status or git *',
+  '/permissions deny run <command>      never run it, e.g. git push *',
   '/permissions remove <n>              remove rule n',
 ].join('\n');
 
@@ -203,11 +310,14 @@ export function parsePermissionsCommand(args: string | undefined): PermissionsCo
     case 'allow':
     case 'deny': {
       const target = second?.toLowerCase();
-      if (target !== 'read' && target !== 'write') throw new Error(`Use read or write: /permissions ${first.toLowerCase()} write <pattern>`);
+      if (target !== 'read' && target !== 'write' && target !== 'run') {
+        throw new Error(`Use read, write or run: /permissions ${first.toLowerCase()} write <pattern>`);
+      }
       if (first.toLowerCase() === 'allow' && target === 'read') {
         throw new Error('Reading inside the folder is already allowed; only deny read rules exist.');
       }
-      return { kind: 'add', rule: { action: first.toLowerCase() as RuleAction, target, pattern: normalizePattern(rest.join(' ')) } };
+      const pattern = target === 'run' ? normalizeCommandPattern(rest.join(' ')) : normalizePattern(rest.join(' '));
+      return { kind: 'add', rule: { action: first.toLowerCase() as RuleAction, target, pattern } };
     }
     default:
       throw new Error(`Unknown /permissions option "${first}".\n${PERMISSIONS_USAGE}`);
@@ -220,7 +330,7 @@ function isRule(value: unknown): value is PermissionRule {
   if (typeof value !== 'object' || value === null) return false;
   const rule = value as Record<string, unknown>;
   return (rule.action === 'allow' || rule.action === 'deny')
-    && (rule.target === 'read' || rule.target === 'write')
+    && (rule.target === 'read' || rule.target === 'write' || rule.target === 'run')
     && typeof rule.pattern === 'string';
 }
 
@@ -256,7 +366,8 @@ export function loadPermissionRules(root: string, baseDir?: string): PermissionR
     if (!isRule(rule)) continue;
     if (rule.action === 'allow' && rule.target === 'read') continue;
     try {
-      valid.push({ action: rule.action, target: rule.target, pattern: normalizePattern(rule.pattern) });
+      const pattern = rule.target === 'run' ? normalizeCommandPattern(rule.pattern) : normalizePattern(rule.pattern);
+      valid.push({ action: rule.action, target: rule.target, pattern });
     } catch {
       // A hand-edited pattern that is not valid any more.
     }

@@ -19,6 +19,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
+import type { ToolDefinition } from '../types/index.js';
 
 /** Characters of output the model gets: the start and the end, the middle left out. */
 export const SHELL_OUTPUT_LIMIT = 30_000;
@@ -303,4 +304,62 @@ export class SudoDialog {
   dispose(): void {
     fs.rmSync(this.dir, { recursive: true, force: true });
   }
+}
+
+/** Seconds a command the model runs may take before it goes to the background. */
+export const DEFAULT_COMMAND_TIMEOUT_SECONDS = 120;
+export const MAX_COMMAND_TIMEOUT_SECONDS = 600;
+
+export const RUN_COMMAND_TOOL: ToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'run_command',
+    description:
+      'Run a shell command in the working folder (git, builds, tests, package managers, scripts) and get its output and exit code. ' +
+      'The user approves each command unless a rule allows it. The command has no keyboard input, so use non-interactive flags. ' +
+      `A command still running after timeout_seconds (default ${DEFAULT_COMMAND_TIMEOUT_SECONDS}) keeps running in the background; ` +
+      'set background to true for servers, emulators and other commands that do not end.',
+    parameters: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'The command line, run with the user\'s shell in the folder' },
+        timeout_seconds: { type: 'integer', description: `Seconds to wait before it goes to the background. Default ${DEFAULT_COMMAND_TIMEOUT_SECONDS}, at most ${MAX_COMMAND_TIMEOUT_SECONDS}` },
+        background: { type: 'boolean', description: 'Start it in the background and return at once. Default false' },
+      },
+      required: ['command'],
+    },
+  },
+};
+
+export interface CommandRequest {
+  command: string;
+  timeoutSeconds: number;
+  background: boolean;
+}
+
+/** The arguments of a run_command call, or an error text for the model. */
+export function parseCommandRequest(rawArguments: string): CommandRequest | string {
+  let args: Record<string, unknown>;
+  try {
+    const parsed: unknown = rawArguments.trim() === '' ? {} : JSON.parse(rawArguments);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('not an object');
+    args = parsed as Record<string, unknown>;
+  } catch {
+    return 'ERROR: the arguments are not a valid JSON object';
+  }
+  const command = typeof args.command === 'string' ? args.command.trim() : '';
+  if (command === '') return 'ERROR: command is missing';
+  const timeout = typeof args.timeout_seconds === 'number' && Number.isFinite(args.timeout_seconds)
+    ? Math.min(MAX_COMMAND_TIMEOUT_SECONDS, Math.max(1, Math.round(args.timeout_seconds)))
+    : DEFAULT_COMMAND_TIMEOUT_SECONDS;
+  return { command, timeoutSeconds: timeout, background: args.background === true };
+}
+
+/** The tool result of a command that ended. */
+export function commandResult(result: ShellResult): string {
+  const output = result.output.trimEnd();
+  return [
+    result.signal ? `Stopped by ${result.signal}${result.signal === 'SIGINT' ? ' (the user pressed Ctrl+C)' : ''}.` : `Exit code: ${result.code}`,
+    output ? `Output:\n${clipOutput(output)}` : 'No output.',
+  ].join('\n');
 }

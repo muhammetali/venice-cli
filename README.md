@@ -149,19 +149,22 @@ Apply this change? (y)es, (n)o, (a)lways for this file y
 ```
 
 - The model lists and reads files itself. **In the default mode every write shows a diff and waits for `y`** (`a` approves that file for the rest of the session).
+- **The model runs commands itself** (`git status`, `npm test`, builds, scripts) with its `run_command` tool. Each command is shown and waits for `y` (`a` approves that exact command for the session), unless a run rule allows it. Its output streams on screen and goes back to the model. Ctrl+C stops it, Ctrl+B sends it to the background (`/jobs`), and one still running after 2 minutes (the model can ask for up to 10) goes there by itself; servers and emulators can start in the background. Commands have no keyboard input. Note that a command runs with your rights: the file tools' limits below (blocked files, the folder boundary, `/undo`) do not apply to it, which is why commands ask by default.
 - **Permission modes**, switched with Shift+Tab and shown in the status bar:
-  - `ask` (default): every write asks for approval.
-  - `auto-edit`: writes inside the folder are applied without asking; the diff is still printed, and `/undo` reverts them.
-  - `plan`: read only. The model is not even offered the write tools, so it investigates and proposes a plan.
+  - `⏵ ask` (default): every write and command asks for approval.
+  - `⏵⏵ auto-edit`: writes inside the folder are applied without asking; the diff is still printed, and `/undo` reverts them. Commands still ask.
+  - `⏸ plan`: read only. The model is not even offered the write and command tools, so it investigates and proposes a plan.
 
   The mode and the rules are enforced by the CLI, not by the model, so they hold for every model. `/settings mode <mode>` sets the mode new sessions start in.
 - **Rules** (`/permissions`), saved per folder in `~/.venice/permissions.json` (never in the folder, so a cloned repository cannot grant itself access):
   - `/permissions allow write src/**`: write there without asking.
   - `/permissions deny write dist/**`: never write there, in any mode.
-  - `/permissions deny read docs/private`: hide it from the model entirely (listing, reading and writing).
+  - `/permissions deny read docs/private`: hide it from the model's file tools entirely (listing, reading and writing).
+  - `/permissions allow run git *`: run matching commands without asking. `*` stands for anything (`git *` also covers a bare `git`); without one the command must match exactly (`npm test`). A line with several commands (`a && b`, `a | b`) is allowed only when every part matches; anything a rule cannot judge (`$(…)`, backticks, redirections such as `>`, subshells) always asks, and so do `sudo`, `su` and `doas`.
+  - `/permissions deny run git push *`: never run it; a denied part refuses the whole line.
   - `/permissions remove <n>` removes a rule; `/permissions` lists them.
 
-  Patterns are relative to the folder: `**` crosses folders, `*` does not, a name without `/` (such as `*.md`) matches in any folder, and a folder covers its contents. Deny rules win, then plan mode, then allow rules, then auto-edit.
+  Patterns are relative to the folder: `**` crosses folders, `*` does not, a name without `/` (such as `*.md`) matches in any folder, and a folder covers its contents. Deny rules win, then plan mode, then allow rules, then auto-edit (which covers writes, never commands).
 - **`/undo`** reverts the files the model changed in its last turn (new files are deleted); run it again for the turn before. A file that changed since is left alone and reported.
 - It works only inside the folder; `../` and symbolic links cannot leave it. `.env` files (except `.env.example`), private keys, `.credentials*`, `.git` and `node_modules` are blocked for reading, listing, writing and `@` attachments.
 - `@path` attaches a file, image, audio or video to your message (paths relative to the folder, or `~/...`).
@@ -197,7 +200,7 @@ Apply this change? (y)es, (n)o, (a)lways for this file y
 
   ```
   ʕ•ᴥ•ʔ  kimi-k3 · high   req 2% · DIEM 4.50
-  ▓▓░░░░░░ 21% 54k  ⎇ main*  ● my-project  ⌂ …a1b2c3
+  ▓▒░░░░░░ 21% 54k  ⎇ main*  ● my-project  ⌂ …a1b2c3
   ```
 
   The first line has a bear whose mood follows context pressure and effort, the model, the effort, the permission mode, the share of the rate-limit window used and the balance. The second line has the context bar (green, then yellow from 50% and red from 80%), the git branch (`*` when tracked files changed), the folder and the end of the API key. Turn it off with `/settings statusline off`.

@@ -16,6 +16,8 @@ import {
   sudoShimScript,
   touchIdForSudo,
   usesSudo,
+  commandResult,
+  parseCommandRequest,
 } from './shell-command.js';
 
 const posix = process.platform !== 'win32';
@@ -151,4 +153,16 @@ test('SudoDialog puts a private sudo first on PATH and points SUDO_ASKPASS at th
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
+});
+
+test('parseCommandRequest reads the command, caps the timeout and explains bad arguments', () => {
+  assert.deepEqual(parseCommandRequest('{"command":" ls "}'), { command: 'ls', timeoutSeconds: 120, background: false });
+  assert.deepEqual(parseCommandRequest('{"command":"x","timeout_seconds":0.2,"background":true}'), { command: 'x', timeoutSeconds: 1, background: true });
+  assert.equal(parseCommandRequest('[]'), 'ERROR: the arguments are not a valid JSON object');
+  assert.equal(parseCommandRequest('{"command":5}'), 'ERROR: command is missing');
+});
+
+test('commandResult gives the exit code or the signal, and the output', () => {
+  assert.equal(commandResult({ code: 1, signal: null, output: 'boom\n', durationMs: 1 }), 'Exit code: 1\nOutput:\nboom');
+  assert.equal(commandResult({ code: null, signal: 'SIGINT', output: '', durationMs: 1 }), 'Stopped by SIGINT (the user pressed Ctrl+C).\nNo output.');
 });

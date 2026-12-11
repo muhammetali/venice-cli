@@ -163,8 +163,8 @@ test('/permissions and /undo parse, and /permissions offers its options, modes a
   assert.deepEqual(parseSlashCommand('/undo'), { kind: 'undo' });
   assert.deepEqual(values('/permissions '), ['/permissions mode ', '/permissions allow ', '/permissions deny ', '/permissions remove ']);
   assert.deepEqual(values('/permissions mode '), ['/permissions mode ask', '/permissions mode auto-edit', '/permissions mode plan']);
-  assert.deepEqual(values('/permissions deny '), ['/permissions deny read ', '/permissions deny write ']);
-  assert.deepEqual(values('/permissions allow '), ['/permissions allow write ']);
+  assert.deepEqual(values('/permissions deny '), ['/permissions deny read ', '/permissions deny write ', '/permissions deny run ']);
+  assert.deepEqual(values('/permissions allow '), ['/permissions allow write ', '/permissions allow run ']);
   assert.deepEqual(values('/settings mode p'), ['/settings mode plan']);
   const options = slashSuggestions('/permissions ', context);
   assert.equal(options.find((s) => s.label === 'mode')!.submit, true, 'Enter on mode shows it');
