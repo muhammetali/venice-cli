@@ -318,7 +318,8 @@ export const RUN_COMMAND_TOOL: ToolDefinition = {
       'Run a shell command in the working folder (git, builds, tests, package managers, scripts) and get its output and exit code. ' +
       'The user approves each command unless a rule allows it. The command has no keyboard input, so use non-interactive flags. ' +
       `A command still running after timeout_seconds (default ${DEFAULT_COMMAND_TIMEOUT_SECONDS}) keeps running in the background; ` +
-      'set background to true for servers, emulators and other commands that do not end.',
+      'set background to true for servers, emulators and other commands that do not end, and do not pipe those into tail or head. ' +
+      'A command that leaves a process running goes to the background by itself. You get the result of a background command in a later message.',
     parameters: {
       type: 'object',
       properties: {

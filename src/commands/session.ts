@@ -9,6 +9,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Command } from 'commander';
 import type { ApiKeyRateLimits } from '../lib/account-api.js';
 import { Agent, AgentCancelledError, COMPACT_ACKNOWLEDGEMENT, COMPACT_SUMMARY_PREFIX } from '../lib/agent.js';
@@ -37,7 +38,21 @@ import {
   pasteInsertion,
   PasteStore,
 } from '../lib/paste.js';
-import { backgroundNote, commandBackgroundResult, finishedNote, formatJobs, ShellJobs, tailLines, type ShellJob } from '../lib/shell-jobs.js';
+import {
+  backgroundNote,
+  commandBackgroundResult,
+  finishedNote,
+  formatElapsed,
+  formatJobs,
+  jobResultsMessage,
+  leftRunning,
+  readProcesses,
+  repliesWhenDone,
+  ShellJobs,
+  tailLines,
+  type BackgroundReason,
+  type ShellJob,
+} from '../lib/shell-jobs.js';
 import {
   describeResult,
   parseShellLine,
@@ -132,6 +147,10 @@ const MENU_LABEL_WIDTH = 24;
 const JOB_TAIL_LINES = 40;
 /** How long output may stay open after the shell exited before the command counts as left running. */
 const LEFT_RUNNING_GRACE_MS = 500;
+/** How often a running command's process group is checked for a process it left running. */
+const LEFT_RUNNING_CHECK_MS = 1000;
+/** Checks in a row that must find one before the command goes to the background. */
+const LEFT_RUNNING_CHECKS = 2;
 
 export { parseSlashCommand, SESSION_HELP, type SlashCommand } from '../lib/slash-commands.js';
 
@@ -475,7 +494,11 @@ export async function runSession(options: SessionOptions): Promise<void> {
   /** A question (the main prompt or an approval) is open. */
   let questionOpen = false;
   /** The !command running in the foreground: Ctrl+C stops it, Ctrl+B sends it to the background. */
-  let foreground: { stop: () => void; background: () => void } | undefined;
+  let foreground: { stop: () => void; background: () => void; startedAt: number; backgroundAt?: number } | undefined;
+  /** Results of the model's background commands that the model has not had yet. */
+  const jobReplies: string[] = [];
+  /** Aborts the empty main prompt, so a job result can go to the model at once. */
+  let idlePrompt: AbortController | undefined;
   const jobs = new ShellJobs();
   let inputPrompt = '> ';
   const rl = readline.createInterface({
@@ -697,7 +720,15 @@ export async function runSession(options: SessionOptions): Promise<void> {
           else if (typed.trimStart().startsWith('!')) extra.push(cutToWidth(c.cyan('! shell command') + c.dim(shellHint()), columns));
           else if (policy.mode !== 'ask') extra.push(modeHint(policy.mode, columns));
         } else if (!active && foreground) {
-          extra.push(cutToWidth(c.cyan('running') + c.dim(' · ctrl+c stops it · ctrl+b sends it to the background'), columns));
+          const now = Date.now();
+          const until = foreground.backgroundAt === undefined
+            ? ''
+            : ` · background in ${formatElapsed(Math.max(0, foreground.backgroundAt - now) + 999)}`;
+          extra.push(cutToWidth(
+            c.cyan(`running ${formatElapsed(now - foreground.startedAt)}`) +
+              c.dim(`${until} · ctrl+c stops it · ctrl+b sends it to the background`),
+            columns
+          ));
         }
         return { extra, status: settings.statusline ? statusLines(columns) : [] };
       },
@@ -932,16 +963,40 @@ export async function runSession(options: SessionOptions): Promise<void> {
     return sudoDialog;
   };
 
+  /** Hands a finished background job of the model to it: at once when the prompt is empty, else with the next message. */
+  const deliverJobResult = (note: string) => {
+    jobReplies.push(note);
+    if (idlePrompt && rl.line === '') idlePrompt.abort();
+  };
+
+  /** Resolves once the command's group holds a process it left running, checked until `finished()`. */
+  const watchLeftRunning = async (group: number | undefined, finished: () => boolean, found: () => void) => {
+    if (group === undefined) return;
+    let seen = 0;
+    while (!finished()) {
+      await delay(LEFT_RUNNING_CHECK_MS);
+      if (finished()) return;
+      const processes = await readProcesses();
+      if (!processes || finished()) return;
+      seen = leftRunning(processes, group, process.pid) ? seen + 1 : 0;
+      if (seen >= LEFT_RUNNING_CHECKS) {
+        found();
+        return;
+      }
+    }
+  };
+
   /**
    * Runs a command in its own process group with its output on screen until
-   * it ends, or until it goes to the background: Ctrl+B, `timeoutMs`, a shell
-   * that left something running, or `background` from the start.
+   * it ends, or until it goes to the background: Ctrl+B, `timeoutMs`, a
+   * command that left a process running (`emulator &`, also behind a pipe
+   * such as `| tail`), or `background` from the start.
    */
   const runJob = async (
     shellCommand: string,
     env: NodeJS.ProcessEnv,
     show: (chunk: string) => void,
-    options: { timeoutMs?: number; background?: boolean } = {}
+    options: { timeoutMs?: number; background?: boolean; byModel?: boolean } = {}
   ): Promise<{ kind: 'done'; result: ShellResult } | { kind: 'background'; job: ShellJob }> => {
     let job: ShellJob | undefined;
     const handle = startShellCommand(shellCommand, {
@@ -954,34 +1009,51 @@ export async function runSession(options: SessionOptions): Promise<void> {
     job = jobs.add(shellCommand, handle);
     const started = job;
     let stops = 0;
-    let toBackground = () => {};
-    const backgrounded = new Promise<'background'>((resolve) => {
-      toBackground = () => resolve('background');
+    let settled = false;
+    let toBackground: (reason: BackgroundReason) => void = () => {};
+    const backgrounded = new Promise<BackgroundReason>((resolve) => {
+      toBackground = resolve;
     });
-    if (options.background) toBackground();
+    if (options.background) toBackground('asked');
     foreground = {
       // A second Ctrl+C does not ask.
       stop: () => handle.stop(stops++ === 0 ? 'SIGINT' : 'SIGKILL'),
-      background: toBackground,
+      background: () => toBackground('ctrl-b'),
+      startedAt: started.startedAt,
+      ...(options.timeoutMs ? { backgroundAt: started.startedAt + options.timeoutMs } : {}),
     };
     // The shell ended but something it started still holds the output ("emulator &").
     void handle.exited.then(() => setTimeout(() => {
-      if (started.result === undefined) toBackground();
+      if (started.result === undefined) toBackground('left-running');
     }, LEFT_RUNNING_GRACE_MS));
-    const timer = options.timeoutMs ? setTimeout(toBackground, options.timeoutMs) : undefined;
+    // The same behind a pipe: "start-emulator.sh | tail" waits for tail, which waits for the emulator.
+    void watchLeftRunning(handle.pid, () => settled || started.result !== undefined, () => toBackground('left-running'));
+    const timer = options.timeoutMs ? setTimeout(() => toBackground('timeout'), options.timeoutMs) : undefined;
+    const ticker = setInterval(() => panel?.render(), 1000);
     panel?.render();
     const outcome = await Promise.race([handle.done, backgrounded]);
+    settled = true;
     if (timer) clearTimeout(timer);
+    clearInterval(ticker);
     foreground = undefined;
     panel?.render();
-    if (outcome !== 'background') return { kind: 'done', result: outcome };
+    if (typeof outcome !== 'string') return { kind: 'done', result: outcome };
     started.foreground = false;
-    console.log(c.dim(`  [${started.id}] runs in the background · /jobs ${started.id} shows its output · /kill ${started.id} stops it`));
+    started.reason = outcome;
+    const how = `/jobs ${started.id} shows its output · /kill ${started.id} stops it`;
+    const why = outcome === 'left-running'
+      ? 'left a process running, so it goes on in the background'
+      : outcome === 'timeout'
+        ? `still runs after ${formatElapsed(options.timeoutMs ?? 0)}, so it goes on in the background`
+        : 'runs in the background';
+    console.log(c.dim(`  [${started.id}] ${why} · ${how}`));
     void handle.done.then((result) => {
       const line = `${(result.code === 0 ? c.dim : c.yellow)(`  [${started.id}] ended (${describeResult(result)}): ${terminalSafe(started.command)}`)}\n`;
       if (panel) panel.print(line);
       else process.stdout.write(line);
-      agent.note(finishedNote(started, result));
+      const note = finishedNote(started, result);
+      if (options.byModel && repliesWhenDone(started) && settings.shellreply !== false) deliverJobResult(note);
+      else agent.note(note);
     });
     return { kind: 'background', job: started };
   };
@@ -1063,6 +1135,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
     const outcome = await runJob(request.command, dialog ? dialog.env() : process.env, writer.show, {
       timeoutMs: request.timeoutSeconds * 1000,
       background: request.background,
+      byModel: true,
     });
     writer.endLine();
     if (outcome.kind === 'background') return commandBackgroundResult(outcome.job, outcome.job.handle.output());
@@ -1105,6 +1178,8 @@ export async function runSession(options: SessionOptions): Promise<void> {
 
   const stopJobs = () => jobs.stopAll('SIGTERM');
   process.on('exit', stopJobs);
+  // Jobs run in process groups of their own, so closing the terminal does not reach them: stop them here.
+  process.once('SIGHUP', () => process.exit(129));
 
   const printSettings = () => {
     const values = settingValues();
@@ -1188,6 +1263,13 @@ export async function runSession(options: SessionOptions): Promise<void> {
   panel?.start();
 
   for (;;) {
+    // Results of the model's background commands go to it without waiting for the user.
+    if (jobReplies.length > 0) {
+      const notes = jobReplies.splice(0);
+      console.log(c.dim('  sending the result of the background command to the model'));
+      await sendMessage(jobResultsMessage(notes));
+      continue;
+    }
     if (Date.now() - gitReadAt > GIT_INFO_TTL_MS) {
       git = readGitInfo(workspace.root);
       gitReadAt = Date.now();
@@ -1202,15 +1284,20 @@ export async function runSession(options: SessionOptions): Promise<void> {
       menu.moved = picking;
       menuActive = true;
       // The echo keeps placeholders such as [Pasted text #1 +3 lines]; the model gets the text.
-      const raw = await question('> ', undefined, false, initial).finally(() => {
+      idlePrompt = new AbortController();
+      const raw = await question('> ', idlePrompt.signal, false, initial).finally(() => {
         menuActive = false;
         picking = false;
+        idlePrompt = undefined;
       });
       line = pastes.expand(raw).trim();
       if (line !== '') panel?.print(`${c.bold('> ')}${terminalSafe(raw.trim())}\n`);
-    } catch {
+    } catch (error) {
+      if (error instanceof AgentCancelledError && jobReplies.length > 0) continue; // a job result is waiting
       break; // Ctrl+D or closed
     }
+    // The user wrote something first: the waiting results go with it.
+    if (line !== '') for (const note of jobReplies.splice(0)) agent.note(note);
     if (line === '') continue; // the box stays as it is
 
     const shellCommand = parseShellLine(line);

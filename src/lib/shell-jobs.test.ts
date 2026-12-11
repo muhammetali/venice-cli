@@ -2,7 +2,20 @@ import assert from 'node:assert/strict';
 import * as os from 'node:os';
 import test from 'node:test';
 import { startShellCommand, type ShellHandle, type ShellResult } from './shell-command.js';
-import { backgroundNote, finishedNote, formatJobs, ShellJobs, tailLines } from './shell-jobs.js';
+import {
+  backgroundNote,
+  commandBackgroundResult,
+  finishedNote,
+  formatElapsed,
+  formatJobs,
+  jobResultsMessage,
+  leftRunning,
+  parseProcessList,
+  readProcesses,
+  repliesWhenDone,
+  ShellJobs,
+  tailLines,
+} from './shell-jobs.js';
 
 const posix = process.platform !== 'win32';
 
@@ -82,4 +95,90 @@ test('stop signals the whole process group, children included', { skip: !posix }
   assert.ok(result.signal === 'SIGINT' || result.code !== 0);
   assert.ok(!result.output.includes('never'));
   assert.ok(result.durationMs < 5000);
+});
+
+test('parseProcessList reads ps lines and skips anything else', () => {
+  assert.deepEqual(parseProcessList('    1     0     1\n  211     1   211\n\nPID PPID PGID\n'), [
+    { pid: 1, ppid: 0, pgid: 1 },
+    { pid: 211, ppid: 1, pgid: 211 },
+  ]);
+});
+
+test('leftRunning finds a process of the group whose parent is outside it', () => {
+  const owner = 50;
+  // shell 100 (child of the CLI) → tail 101; the script that started the emulator is gone, so 102 went to init.
+  const piped = [
+    { pid: 100, ppid: owner, pgid: 100 },
+    { pid: 101, ppid: 100, pgid: 100 },
+    { pid: 102, ppid: 1, pgid: 100 },
+  ];
+  assert.equal(leftRunning(piped, 100, owner), true);
+  // A subreaper (systemd --user) instead of init counts the same.
+  assert.equal(leftRunning([{ pid: 100, ppid: owner, pgid: 100 }, { pid: 102, ppid: 900, pgid: 100 }], 100, owner), true);
+  // A build with workers: every parent is in the group.
+  const build = [
+    { pid: 100, ppid: owner, pgid: 100 },
+    { pid: 101, ppid: 100, pgid: 100 },
+    { pid: 102, ppid: 101, pgid: 101 },
+    { pid: 103, ppid: 101, pgid: 100 },
+  ];
+  assert.equal(leftRunning(build, 100, owner), false);
+  // Other groups do not matter.
+  assert.equal(leftRunning([{ pid: 100, ppid: owner, pgid: 100 }, { pid: 300, ppid: 1, pgid: 300 }], 100, owner), false);
+  // The shell itself is never counted, even once it ran exec.
+  assert.equal(leftRunning([{ pid: 100, ppid: owner, pgid: 100 }], 100, owner), false);
+});
+
+test('the model gets the result of its background command by itself, except for one that left a process running', () => {
+  const jobs = new ShellJobs();
+  const job = jobs.add('npm test', fakeHandle().handle, 0);
+  assert.equal(repliesWhenDone(job), false, 'not in the background');
+  for (const reason of ['asked', 'ctrl-b', 'timeout'] as const) {
+    job.reason = reason;
+    assert.equal(repliesWhenDone(job), true, reason);
+  }
+  job.reason = 'left-running';
+  assert.equal(repliesWhenDone(job), false);
+  assert.match(commandBackgroundResult(job, ''), /keeps running .* background set to true and without a pipe/s);
+  job.reason = 'timeout';
+  assert.match(commandBackgroundResult(job, 'half\n'), /sent to you in a message of its own .*\nOutput so far:\nhalf$/s);
+  const message = jobResultsMessage(['Background job 1 ended:', 'Background job 2 ended:']);
+  assert.match(message, /^\[Session note: .*not typed by the user\.\]\n\nBackground job 1 ended:\n\nBackground job 2 ended:$/);
+});
+
+test('formatElapsed shows seconds, minutes and hours', () => {
+  assert.deepEqual([formatElapsed(999), formatElapsed(65_000), formatElapsed(3_725_000)], ['0s', '1m 5s', '1h 2m']);
+});
+
+test('a script that leaves a process behind a pipe is found while the pipe still waits', { skip: !posix }, async () => {
+  // The bug report: "start-emulator.sh | tail -5" — the script ends, the emulator keeps tail waiting.
+  const handle = startShellCommand("sh -c 'sleep 30 &' | tail -5", { cwd: os.tmpdir() });
+  try {
+    let found = false;
+    for (let attempt = 0; attempt < 30 && !found; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const processes = await readProcesses();
+      assert.ok(processes, 'ps works');
+      found = leftRunning(processes, handle.pid!, process.pid);
+    }
+    assert.equal(found, true);
+    const exited = await Promise.race([handle.exited.then(() => 'exited'), new Promise((resolve) => setTimeout(() => resolve('waiting'), 300))]);
+    assert.equal(exited, 'waiting', 'the shell itself still waits for tail');
+  } finally {
+    handle.stop('SIGKILL');
+    await handle.done;
+  }
+});
+
+test('an ordinary pipeline is not taken for one that left a process running', { skip: !posix }, async () => {
+  const handle = startShellCommand('sleep 1 | cat', { cwd: os.tmpdir() });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const processes = await readProcesses();
+    assert.ok(processes);
+    assert.equal(leftRunning(processes, handle.pid!, process.pid), false);
+  } finally {
+    handle.stop('SIGKILL');
+    await handle.done;
+  }
 });

@@ -97,7 +97,9 @@ export function agentSystemPrompt(root: string, commands = false): string {
     ...(commands
       ? ['Use run_command to run shell commands yourself (git, builds, tests, scripts); do not ask the user to run a command you can run.',
           'Prefer the file tools for reading and changing files. run_command returns stdout and stderr together, so 2>&1 is not needed.',
-          'Run one simple command per call where you can: the user allows commands by name, and chained or redirected lines need their approval.']
+          'Run one simple command per call where you can: the user allows commands by name, and chained or redirected lines need their approval.',
+          'Start servers, emulators, watchers and other commands that keep running with background set to true, and never pipe them into tail or head: the pipe would wait for them to end.',
+          'A command in the background sends you its result in a message of its own when it ends; do not wait, sleep or poll for it.']
       : []),
     `By default the user approves every write${commands ? ' and command' : ''}. If one is declined or refused, do not retry it; ask what they want instead.`,
     'The permission mode can change during the conversation; a [Session note] in the user message says so.',
