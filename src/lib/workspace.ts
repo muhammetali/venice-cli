@@ -5,7 +5,8 @@
  * - Paths stay inside the folder, including through symbolic links.
  * - Secrets (.env files, private keys, credentials) and .git / node_modules
  *   cannot be read, listed or written.
- * - A write changes nothing on disk until `confirm` approves the diff.
+ * - A write changes nothing on disk until `confirm` approves the diff
+ *   (the session's permission mode and rules decide whether it asks).
  *
  * Tool arguments come from the model and are treated as untrusted input.
  */
@@ -40,10 +41,30 @@ export function isDeniedName(name: string): boolean {
 }
 
 export type WriteRequest = { path: string; isNew: boolean; diff: DiffLine[] };
-export type ConfirmWrite = (request: WriteRequest) => Promise<boolean>;
+/** true writes, false means the user declined, and `refused` gives the model a reason (a mode or a rule). */
+export type WriteAnswer = boolean | { refused: string };
+export type ConfirmWrite = (request: WriteRequest) => Promise<WriteAnswer>;
+
+/** A write that happened, with what the file held before (null: it did not exist), for /undo. */
+export interface FileChange {
+  /** Path relative to the folder, with forward slashes. */
+  path: string;
+  before: { text: string; mode: number } | null;
+  after: string;
+  /** Folders the write created, outermost first. */
+  createdDirs: string[];
+}
 
 export class Workspace {
   readonly root: string;
+  /**
+   * Extra paths kept from the model (the folder's deny read rules): returns
+   * the reason for a path relative to the folder, or undefined. Hidden paths
+   * are left out of listings and cannot be read or written.
+   */
+  hidden?: (rel: string) => string | undefined;
+  /** Called after every write, for /undo. */
+  onWrite?: (change: FileChange) => void;
 
   private constructor(root: string) {
     this.root = root;
@@ -76,6 +97,8 @@ export class Workspace {
     if (!this.within(absolute)) throw new WorkspaceAccessError(`Path is outside the working folder: ${rel}`);
     const denied = this.deniedPart(absolute);
     if (denied !== undefined) throw new WorkspaceAccessError(`Access to this path is blocked: ${denied}`);
+    const hidden = this.hidden?.(this.display(absolute));
+    if (hidden !== undefined) throw new WorkspaceAccessError(`Access to this path is blocked: ${hidden}`);
 
     // The real location of the nearest existing ancestor must also be inside,
     // and must not be a blocked file reached through a link.
@@ -114,11 +137,12 @@ export class Workspace {
       const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((x, y) => x.name.localeCompare(y.name));
       for (const entry of entries) {
         if (isDeniedName(entry.name)) continue;
+        const full = path.join(dir, entry.name);
+        if (this.hidden?.(this.display(full)) !== undefined) continue;
         if (out.length >= MAX_LIST_ENTRIES) {
           truncated = true;
           return;
         }
-        const full = path.join(dir, entry.name);
         out.push(this.display(full) + (entry.isDirectory() ? '/' : ''));
         if (recursive && entry.isDirectory()) walk(full);
       }
@@ -183,14 +207,22 @@ export class Workspace {
     confirm: ConfirmWrite
   ): Promise<string> {
     const shown = this.display(absolute);
-    const approved = await confirm({ path: shown, isNew: before === null, diff: lineDiff(before?.text ?? '', after) });
-    if (!approved) {
+    const answer = await confirm({ path: shown, isNew: before === null, diff: lineDiff(before?.text ?? '', after) });
+    if (typeof answer === 'object') {
+      return `The write to ${shown} was NOT made: ${answer.refused}. The file is unchanged. Do not retry it.`;
+    }
+    if (!answer) {
       return `The user DECLINED the write to ${shown}. The file is unchanged. Ask why, or suggest another approach.`;
     }
     // The folders are checked again: the answer may have taken a while.
     this.resolve(this.display(absolute));
+    const createdDirs: string[] = [];
+    for (let dir = path.dirname(absolute); this.within(dir) && dir !== this.root && !fs.existsSync(dir); dir = path.dirname(dir)) {
+      createdDirs.unshift(this.display(dir));
+    }
     fs.mkdirSync(path.dirname(absolute), { recursive: true });
     writeFileAtomic(absolute, after, before ? { mode: before.mode } : {});
+    this.onWrite?.({ path: shown, before, after, createdDirs });
     return `${shown} ${before === null ? 'created' : 'updated'} (${after.split('\n').length} lines).`;
   }
 }

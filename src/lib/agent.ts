@@ -5,6 +5,7 @@
  */
 
 import { chatCompletionStream } from './api.js';
+import type { PermissionMode } from './permissions.js';
 import { reconstructStreamToolCalls, type StreamToolCallDelta } from './stream-tool-calls.js';
 import type { ReasoningEffort } from './structured-output.js';
 import {
@@ -15,6 +16,24 @@ import {
   type WorkspaceToolEvent,
 } from './workspace.js';
 import { messageContentToText, type Message, type MessageContent } from '../types/index.js';
+
+/** The tools that change files; plan mode does not offer them. */
+export const WRITE_TOOLS: ReadonlySet<string> = new Set(['edit_file', 'write_file']);
+
+/** The tools the model is offered in `mode`. */
+export function toolsForMode(mode: PermissionMode) {
+  return mode === 'plan' ? WORKSPACE_TOOLS.filter((tool) => !WRITE_TOOLS.has(tool.function.name)) : WORKSPACE_TOOLS;
+}
+
+/** The tool event for a write tool a model called in plan mode anyway; its path is the tool's name. */
+export const PLAN_BLOCKED_EVENT = 'plan_blocked';
+
+/** What the model is told when the permission mode changes. */
+export const MODE_NOTES: Record<PermissionMode, string> = {
+  ask: 'Permission mode: ask. The user approves each write.',
+  'auto-edit': 'Permission mode: auto-edit. Writes inside the folder are applied without asking, and the user can undo them. Still say which files you changed.',
+  plan: 'Permission mode: plan (read only). You can list and read files, but you cannot write; the write tools are not available. Investigate and propose a plan, and do not claim to have changed any file.',
+};
 
 /** Tool rounds allowed for one user message before the loop stops. */
 export const MAX_TOOL_ROUNDS = 25;
@@ -62,7 +81,8 @@ export function agentSystemPrompt(root: string): string {
     `You are an assistant working in the folder ${root} through the Venice CLI.`,
     'Use list_files and read_file to see files; never guess what a file contains.',
     'Read a file before changing it. Use edit_file for small changes and write_file for new files or full rewrites.',
-    'The user approves every write. If a write is declined, do not retry it; ask what they want instead.',
+    'By default the user approves every write. If a write is declined or refused, do not retry it; ask what they want instead.',
+    'The permission mode can change during the conversation; a [Session note] in the user message says so.',
     'Paths are relative to the folder. .env files, keys, credentials, .git and node_modules are not accessible;',
     'do not suggest ways around these limits, such as copying or renaming a blocked file.',
     "Reply in the user's language. Be brief, and say which files you changed.",
@@ -121,6 +141,12 @@ export class Agent {
   model: string;
   /** Reasoning effort sent with every request; undefined leaves it to the model. */
   effort?: ReasoningEffort;
+  /** Plan mode takes the write tools away; the other modes are applied by the session's confirm. */
+  permissionMode: PermissionMode = 'ask';
+  /** The mode the model was last told about (the system prompt describes ask). */
+  private toldMode: PermissionMode = 'ask';
+  /** Notes for the model, sent with the next user message (e.g. after /undo). */
+  private notes: string[] = [];
   private messages: Message[];
   /** Tokens of the last request plus its reply: the size of the context as the API counted it. */
   private reportedContext: number | undefined;
@@ -154,12 +180,31 @@ export class Agent {
   reset(): void {
     this.messages = this.messages.slice(0, 1);
     this.reportedContext = undefined;
+    this.toldMode = 'ask';
+    this.notes = [];
+  }
+
+  /** Adds a note the model reads with the next user message. */
+  note(text: string): void {
+    this.notes.push(text);
+  }
+
+  /** `content` with the pending notes (and a mode change) in front. */
+  private withNotes(content: MessageContent): MessageContent {
+    const notes = [...this.notes];
+    if (this.permissionMode !== this.toldMode) notes.unshift(MODE_NOTES[this.permissionMode]);
+    if (notes.length === 0) return content;
+    const prefix = notes.map((note) => `[Session note: ${note}]`).join('\n');
+    return typeof content === 'string'
+      ? `${prefix}\n\n${content}`
+      : [{ type: 'text', text: prefix }, ...content];
   }
 
   /** Continues a saved conversation (without its system prompt) and its token totals. */
   load(conversation: readonly Message[], usage?: Usage): void {
     this.messages = [this.messages[0], ...conversation.filter((message) => message.role !== 'system')];
     this.reportedContext = undefined;
+    this.toldMode = 'ask';
     if (usage) {
       this.usage.prompt_tokens = usage.prompt_tokens;
       this.usage.completion_tokens = usage.completion_tokens;
@@ -203,7 +248,8 @@ export class Agent {
    */
   async send(content: MessageContent, signal?: AbortSignal): Promise<string> {
     const checkpoint = this.messages.length;
-    this.messages.push({ role: 'user', content });
+    const told = { mode: this.permissionMode, notes: this.notes.length };
+    this.messages.push({ role: 'user', content: this.withNotes(content) });
     const aborted = abortPromise(signal);
     try {
       for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
@@ -213,12 +259,22 @@ export class Agent {
           content: text,
           ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
         });
-        if (toolCalls.length === 0) return text;
+        if (toolCalls.length === 0) {
+          // Only now are the notes delivered: a failed turn is rolled back with them.
+          this.toldMode = told.mode;
+          this.notes.splice(0, told.notes);
+          return text;
+        }
 
         // One at a time, so approval prompts never overlap.
         for (const call of toolCalls) {
           if (signal?.aborted) throw new AgentCancelledError();
-          const result = await executeWorkspaceTool(
+          // A model may still call a tool it was not offered; plan mode holds anyway.
+          const blocked = this.permissionMode === 'plan' && WRITE_TOOLS.has(call.function.name);
+          if (blocked) this.hooks.onToolEvent?.({ tool: PLAN_BLOCKED_EVENT, path: call.function.name });
+          const result = blocked
+            ? `ERROR: ${call.function.name} is not available in plan mode (read only). Propose the change instead.`
+            : await executeWorkspaceTool(
             this.workspace,
             call.function.name,
             call.function.arguments,
@@ -241,7 +297,7 @@ export class Agent {
   private async streamRound(aborted: Promise<never> | undefined, messages: Message[], conversation: boolean) {
     const iterator = this.stream(messages, {
       model: this.model,
-      ...(conversation ? { tools: WORKSPACE_TOOLS } : {}),
+      ...(conversation ? { tools: toolsForMode(this.permissionMode) } : {}),
       venice_parameters: { strip_thinking_response: true },
       ...(this.effort ? { reasoning_effort: this.effort } : {}),
       ...(this.hooks.onResponseHeaders ? { onHeaders: this.hooks.onResponseHeaders } : {}),

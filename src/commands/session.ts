@@ -60,7 +60,20 @@ import {
   type MenuKey,
   type SlashCommand,
 } from '../lib/slash-commands.js';
+import {
+  formatRule,
+  loadPermissionRules,
+  nextPermissionMode,
+  parsePermissionMode,
+  parsePermissionsCommand,
+  PERMISSION_MODE_DESCRIPTIONS,
+  PermissionPolicy,
+  PERMISSIONS_USAGE,
+  savePermissionRules,
+  type PermissionMode,
+} from '../lib/permissions.js';
 import { REASONING_EFFORTS, type ReasoningEffort } from '../lib/structured-output.js';
+import { describeUndo, UndoJournal } from '../lib/undo.js';
 import { isDeniedName, Workspace, type WorkspaceToolEvent } from '../lib/workspace.js';
 import type { MessageContent, Model } from '../types/index.js';
 
@@ -69,6 +82,7 @@ const SESSION_FLAGS = new Set(['-c', '--continue', '-r', '--resume', '-d', '--di
 const EXIT_CONFIRM_WINDOW_MS = 2000;
 
 const TOOL_LABELS: Record<string, string> = {
+  plan_blocked: 'Blocked in plan mode:',
   list_files: 'List',
   read_file: 'Read',
   edit_file: 'Edit',
@@ -141,6 +155,7 @@ function parseSwitch(value: string, key: string): boolean {
 export type SettingChange =
   | { key: 'model'; value: string }
   | { key: 'effort'; value: ReasoningEffort | undefined }
+  | { key: 'mode'; value: PermissionMode }
   | { key: 'statusline' | 'autosave'; value: boolean };
 
 /** The change `/settings <key> <value>` asks for. */
@@ -154,9 +169,20 @@ export function parseSettingChange(key: string, value: string | undefined): Sett
       return { key, value: value.trim() };
     case 'effort':
       return { key, value: parseEffort(value) };
+    case 'mode':
+      return { key, value: parsePermissionMode(value) };
     default:
       return { key: key as 'statusline' | 'autosave', value: parseSwitch(value, key) };
   }
+}
+
+/** The line under the prompt while auto-edit or plan is on, as in other AI CLIs. */
+export function modeHint(mode: PermissionMode, columns: number, paint: Painter = getChalk() as unknown as Painter): string {
+  const text = mode === 'auto-edit' ? '⏵⏵ auto-edit on' : mode === 'plan' ? '⏸ plan mode on (read only)' : 'ask mode';
+  const tone = mode === 'auto-edit' ? paint.yellow : mode === 'plan' ? paint.magenta : paint.dim;
+  const hint = ' (shift+tab to cycle)';
+  // Cut the plain text, never a coloured one: a cut escape code would leak.
+  return displayWidth(text + hint) <= columns ? `${tone(text)}${paint.dim(hint)}` : tone(cutToWidth(text, columns));
 }
 
 /** "just now", "5m ago", "3h ago", "2d ago", or the date for anything older than a week. */
@@ -328,6 +354,11 @@ export async function runSession(options: SessionOptions): Promise<void> {
   const onStdinKey = (text: string | undefined, key: MenuKey & { sequence?: string } | undefined) => {
     const sequence = key?.sequence ?? text;
     if (sequence === undefined) return;
+    if (menuActive && key?.name === 'tab' && key.shift) {
+      setMode(nextPermissionMode(policy.mode));
+      footer.render();
+      return;
+    }
     const items = menuActive ? slashSuggestions(rl.line, suggestionContext()) : [];
     const action = menuActive ? menuKey(menu, key ?? {}, rl.line, items) : { type: 'pass' as const };
     if (action.type === 'pass') {
@@ -389,15 +420,44 @@ export async function runSession(options: SessionOptions): Promise<void> {
       limits = { ...limits, ...parseRateLimitHeaders(headers) };
     },
     confirm: async ({ path: file, isNew, diff }) => {
+      const verdict = policy.decideWrite(file);
+      if (verdict.decision === 'deny') {
+        console.log(c.yellow(`  Not written: ${terminalSafe(file)} (${verdict.reason})`));
+        return { refused: verdict.reason };
+      }
       console.log(c.bold(`\n${isNew ? 'New file' : 'Change'}: ${terminalSafe(file)}`));
       printDiff(diff);
-      const answer = (await ask(rl, c.bold('Apply this change? (y/n) '), current?.signal)).trim().toLowerCase();
+      if (verdict.decision === 'allow') {
+        console.log(c.green(`  applied (${verdict.reason}; /undo reverts it)`));
+        return true;
+      }
+      const answer = (await ask(rl, c.bold('Apply this change? (y)es, (n)o, (a)lways for this file '), current?.signal)).trim().toLowerCase();
+      if (answer === 'a' || answer === 'always') {
+        policy.allowedThisSession.add(file);
+        console.log(c.green('  applied; this file will not ask again in this session'));
+        return true;
+      }
       const approved = answer === 'y' || answer === 'yes';
       console.log(approved ? c.green('  applied') : c.red('  declined'));
       return approved;
     },
   });
   agent.effort = resumed ? resumed.effort : settings.effort;
+
+  // What the model may do: the mode (Shift+Tab), the folder's saved rules and
+  // this session's "always" answers. /undo reverts a turn's writes.
+  const policy = new PermissionPolicy(settings.mode ?? 'ask', loadPermissionRules(workspace.root));
+  const setMode = (mode: PermissionMode) => {
+    policy.mode = mode;
+    agent.permissionMode = mode;
+  };
+  setMode(policy.mode);
+  workspace.hidden = (rel) => {
+    const rule = policy.readDenial(rel);
+    return rule ? `the permission rule "${formatRule(rule)}"` : undefined;
+  };
+  const journal = new UndoJournal(workspace);
+  workspace.onWrite = (change) => journal.record(change);
 
   let git: { branch?: string; dirty?: boolean } = {};
   let gitReadAt = 0;
@@ -407,6 +467,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
     contextTokens: agent.contextTokens,
     contextLimit: modelContext(modelInfo(agent.model)),
     effort: agent.effort,
+    mode: policy.mode,
     keyHint,
     limits,
     folder: path.basename(workspace.root),
@@ -425,7 +486,9 @@ export async function runSession(options: SessionOptions): Promise<void> {
   });
   const footer = new PromptFooter(rl, keys as unknown as NodeJS.ReadStream, process.stdout, (typed, columns) => {
     const lines = [promptRule(columns, c.dim)];
-    if (!menu.dismissed) lines.push(...formatMenu(slashSuggestions(typed, suggestionContext()), columns, paint, menu.selected));
+    const items = menu.dismissed ? [] : slashSuggestions(typed, suggestionContext());
+    if (items.length > 0) lines.push(...formatMenu(items, columns, paint, menu.selected));
+    else if (policy.mode !== 'ask') lines.push(modeHint(policy.mode, columns));
     if (settings.statusline && !pinned.active) lines.push(...statusLines(columns));
     return lines;
   }, () => pinned.sequence());
@@ -504,6 +567,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
       ? `${formatTokens(agent.contextTokens)} / ${formatTokens(contextLimit)} tokens (${percent}%)`
       : `${formatTokens(agent.contextTokens)} tokens`);
     row('Effort', `${agent.effort ?? 'default'}${info && !supportsEffort(info) ? c.dim(' (not supported by this model)') : ''}`);
+    row('Mode', `${policy.mode} ${c.dim(`(${policy.rules.length} rule${policy.rules.length === 1 ? '' : 's'}; /permissions)`)}`);
     row('API key', `${keyHint ?? '(none)'} ${c.dim(`from ${keySource}`)}`);
     row('Tokens', `${agent.usage.prompt_tokens} in, ${agent.usage.completion_tokens} out this session`);
     let account: ApiKeyRateLimits | undefined;
@@ -555,10 +619,66 @@ export async function runSession(options: SessionOptions): Promise<void> {
     console.log(c.dim('Change it with /model <id>. Models without tool support are not listed.'));
   };
 
+  const permissions = (args: string | undefined) => {
+    const request = parsePermissionsCommand(args);
+    switch (request.kind) {
+      case 'mode':
+        if (request.mode) setMode(request.mode);
+        console.log(`Mode: ${c.bold(policy.mode)} ${c.dim(`- ${PERMISSION_MODE_DESCRIPTIONS[policy.mode]}`)}`);
+        if (!request.mode) console.log(c.dim('Shift+Tab cycles ask → auto-edit → plan. /settings mode <mode> sets the default.'));
+        return;
+      case 'add': {
+        const rule = formatRule(request.rule);
+        if (policy.rules.some((existing) => formatRule(existing) === rule)) {
+          console.log(c.dim(`Already a rule: ${terminalSafe(rule)}`));
+          return;
+        }
+        savePermissionRules(workspace.root, [...policy.rules, request.rule]);
+        policy.rules.push(request.rule);
+        console.log(c.dim(`Rule ${policy.rules.length} added: ${terminalSafe(rule)} (saved for this folder).`));
+        return;
+      }
+      case 'remove': {
+        const removed = policy.rules[request.index - 1];
+        if (!removed) throw new Error(`There is no rule ${request.index}. /permissions lists them.`);
+        const rest = policy.rules.filter((_, index) => index !== request.index - 1);
+        savePermissionRules(workspace.root, rest);
+        policy.rules = rest;
+        console.log(c.dim(`Removed: ${terminalSafe(formatRule(removed))}`));
+        return;
+      }
+      case 'list':
+        console.log(`Mode: ${c.bold(policy.mode)} ${c.dim(`- ${PERMISSION_MODE_DESCRIPTIONS[policy.mode]}`)}`);
+        if (policy.rules.length === 0) console.log(c.dim('No rules for this folder.'));
+        else policy.rules.forEach((rule, index) => console.log(`  ${String(index + 1).padStart(2)}  ${terminalSafe(formatRule(rule))}`));
+        if (policy.allowedThisSession.size > 0) {
+          console.log(c.dim(`Allowed for this session: ${[...policy.allowedThisSession].map((file) => terminalSafe(file)).join(', ')}`));
+        }
+        console.log(c.dim('Blocked always: .env files, keys, credentials, .git, node_modules and paths outside the folder.'));
+        console.log(c.dim(PERMISSIONS_USAGE));
+        return;
+    }
+  };
+
+  const undo = () => {
+    const result = journal.undo();
+    if (!result) {
+      console.log(c.dim('Nothing to undo: the model has not changed any file in this session.'));
+      return;
+    }
+    const lines = describeUndo(result);
+    for (const line of lines) console.log(line.startsWith('kept') ? c.yellow(`  ${terminalSafe(line)}`) : c.green(`  ${terminalSafe(line)}`));
+    if (result.restored.length + result.deleted.length > 0) {
+      agent.note(`The user ran /undo and reverted file changes you made: ${lines.join('; ')}. Read files again before you change them.`);
+    }
+    if (journal.available > 0) console.log(c.dim(`  /undo again reverts the turn before (${journal.available} left).`));
+  };
+
   const printSettings = () => {
     const row = (label: string, value: string) => console.log(`  ${c.cyan(label.padEnd(11))} ${value}`);
     row('model', `${getDefaultModel()} ${c.dim('(default for new sessions)')}`);
     row('effort', settings.effort ?? 'default');
+    row('mode', `${settings.mode ?? 'ask'} ${c.dim('(permission mode for new sessions)')}`);
     row('statusline', settings.statusline ? 'on' : 'off');
     row('autosave', settings.autosave ? 'on' : 'off');
     console.log(c.dim('Change one with /settings <key> <value>, e.g. /settings effort high'));
@@ -576,6 +696,11 @@ export async function runSession(options: SessionOptions): Promise<void> {
         settings.effort = change.value;
         agent.effort = change.value;
         console.log(c.dim(`Effort: ${change.value ?? 'default'} (saved, and used in this session).`));
+        break;
+      case 'mode':
+        settings.mode = change.value;
+        setMode(change.value);
+        console.log(c.dim(`Permission mode: ${change.value} (saved, and used in this session).`));
         break;
       case 'statusline':
         settings.statusline = change.value;
@@ -617,7 +742,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
   const fork = commandName() === FORK_COMMAND ? await readForkVersion() : undefined;
   const banner = fork ? `${c.bold(FORK_COMMAND)} ${c.dim(fork.version)}` : c.bold('Venice');
   console.log(`${banner}  ${c.dim('folder')} ${terminalSafe(workspace.root)}  ${c.dim('model')} ${agent.model}`);
-  console.log(c.dim('Type a message, /help for commands. Every file write asks for your approval.\n'));
+  console.log(c.dim('Type a message, /help for commands. Shift+Tab switches ask / auto-edit / plan (read only).\n'));
   if (continueNote) console.log(c.dim(continueNote));
   if (resumed) {
     if (resumed.root !== workspace.root) console.log(c.yellow(`  This session was saved in ${terminalSafe(resumed.root)}.`));
@@ -687,6 +812,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
       for (const kind of ['images', 'files', 'audio', 'videos'] as const) {
         for (const file of attachments[kind]) console.log(c.dim(`  Attached ${terminalSafe(workspace.display(file))}`));
       }
+      journal.beginTurn();
       await agent.send(content, current.signal);
       process.stdout.write('\n\n');
       save();
@@ -784,6 +910,12 @@ export async function runSession(options: SessionOptions): Promise<void> {
       case 'settings':
         if (!command.key) printSettings();
         else await changeSetting(command.key, command.value);
+        return;
+      case 'permissions':
+        permissions(command.args);
+        return;
+      case 'undo':
+        undo();
         return;
       case 'usage':
         console.log(c.dim(`Tokens this session: ${agent.usage.prompt_tokens} in, ${agent.usage.completion_tokens} out`));

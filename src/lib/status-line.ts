@@ -63,6 +63,8 @@ export interface StatusInfo {
   /** The model's context window, when the catalog gave it. */
   contextLimit?: number;
   effort?: ReasoningEffort;
+  /** The permission mode: ask, auto-edit or plan. */
+  mode?: string;
   keyHint?: string;
   limits?: RateLimitSnapshot;
   /** The session folder's name. */
@@ -177,6 +179,13 @@ export function contextBar(percent: number, cells = 8): string {
   return '▓'.repeat(filled) + '░'.repeat(cells - filled);
 }
 
+/** ask is quiet; auto-edit and plan stand out, because they change what a reply can do. */
+function modePart(mode: string): Part {
+  if (mode === 'auto-edit') return { text: '⏵⏵ auto-edit', tone: 'yellow', gap: ' · ' };
+  if (mode === 'plan') return { text: '⏸ plan', tone: 'magenta', gap: ' · ' };
+  return { text: mode, tone: 'dim', gap: ' · ' };
+}
+
 function contextTone(percent: number): Tone {
   return percent >= 80 ? 'red' : percent >= 50 ? 'yellow' : 'green';
 }
@@ -199,6 +208,7 @@ export function formatStatusBar(info: StatusInfo, width: number | undefined, pai
     { text: info.model, tone: 'bold', gap: '  ' },
     { text: info.effort ?? 'default effort', tone: info.effort ? 'plain' : 'dim', gap: ' · ' },
   ];
+  if (info.mode) first.push(modePart(info.mode));
   const right: Part[] = [];
   const requests = usedPercent(limits.remainingRequests, limits.limitRequests);
   if (requests !== undefined) right.push({ text: `req ${requests}%`, tone: requests >= 80 ? 'red' : 'plain', gap: ' · ' });

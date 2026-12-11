@@ -156,3 +156,19 @@ test('once the arrows browse history, a recalled command does not capture them',
   menuKey(state, { name: 'backspace' }, '/model kimi-k2', items('/model kimi-k2'));
   assert.deepEqual(menuKey(state, { name: 'down' }, '/model kimi-k', items('/model kimi-k')), { type: 'redraw' });
 });
+
+test('/permissions and /undo parse, and /permissions offers its options, modes and targets', () => {
+  assert.deepEqual(parseSlashCommand('/permissions'), { kind: 'permissions', args: undefined });
+  assert.deepEqual(parseSlashCommand('/perms allow write src/**'), { kind: 'permissions', args: 'allow write src/**' });
+  assert.deepEqual(parseSlashCommand('/undo'), { kind: 'undo' });
+  assert.deepEqual(values('/permissions '), ['/permissions mode ', '/permissions allow ', '/permissions deny ', '/permissions remove ']);
+  assert.deepEqual(values('/permissions mode '), ['/permissions mode ask', '/permissions mode auto-edit', '/permissions mode plan']);
+  assert.deepEqual(values('/permissions deny '), ['/permissions deny read ', '/permissions deny write ']);
+  assert.deepEqual(values('/permissions allow '), ['/permissions allow write ']);
+  assert.deepEqual(values('/settings mode p'), ['/settings mode plan']);
+  const options = slashSuggestions('/permissions ', context);
+  assert.equal(options.find((s) => s.label === 'mode')!.submit, true, 'Enter on mode shows it');
+  assert.equal(options.find((s) => s.label === 'allow')!.submit, false, 'allow needs more words');
+  assert.ok(slashSuggestions('/', context).length <= MAX_SUGGESTIONS);
+  assert.equal(slashSuggestions('/', context).length, SLASH_COMMANDS.length, 'every command fits in the menu');
+});

@@ -10,6 +10,8 @@ import {
   compactTranscript,
   estimateTokens,
   MAX_TOOL_ROUNDS,
+  MODE_NOTES,
+  toolsForMode,
   type ChatStream,
 } from './agent.js';
 import { Workspace } from './workspace.js';
@@ -270,4 +272,65 @@ test('compactTranscript shortens long tool results', () => {
 
 test('estimateTokens counts about four characters a token', () => {
   assert.equal(estimateTokens([{ role: 'user', content: 'x'.repeat(400) }]), 100);
+});
+
+test('plan mode offers only the read tools and refuses a write call without asking', async () => {
+  const toolSets: (string[] | undefined)[] = [];
+  const sent: Message[][] = [];
+  const rounds = [
+    toolCallChunks('w1', 'write_file', { path: 'plan.txt', content: 'x' }),
+    textChunks('Here is the plan.'),
+  ];
+  const stream = (async function* (messages: Message[], opts: Parameters<ChatStream>[1]) {
+    toolSets.push(opts?.tools?.map((t) => t.function.name));
+    sent.push(messages.map((m) => ({ ...m })));
+    yield* rounds.shift()!;
+  }) as unknown as ChatStream;
+  let asked = 0;
+  const events: string[] = [];
+  const agent = new Agent(workspace, 'm', {
+    confirm: async () => { asked++; return true; },
+    onToolEvent: (event) => events.push(`${event.tool} ${event.path}`),
+  }, stream);
+  agent.permissionMode = 'plan';
+  assert.equal(await agent.send('plan it'), 'Here is the plan.');
+  assert.deepEqual(toolSets[0], ['list_files', 'read_file']);
+  assert.equal(asked, 0, 'confirm is never reached');
+  assert.deepEqual(events, ['plan_blocked write_file'], 'the user sees the blocked call');
+  assert.equal(fs.existsSync(path.join(dir, 'plan.txt')), false);
+  assert.match(String(sent[1].at(-1)!.content), /not available in plan mode/);
+  assert.equal(toolsForMode('ask').length, 4);
+});
+
+test('a mode change and notes reach the model once, with the next message', async () => {
+  const sent: Message[][] = [];
+  const agent = new Agent(workspace, 'm', { confirm: async () => true }, scripted([
+    textChunks('a'), textChunks('b'), textChunks('c'),
+  ], sent));
+  agent.permissionMode = 'auto-edit';
+  agent.note('The user ran /undo.');
+  await agent.send('first');
+  const first = String(sent[0].at(-1)!.content);
+  assert.ok(first.startsWith(`[Session note: ${MODE_NOTES['auto-edit']}]\n[Session note: The user ran /undo.]\n\nfirst`));
+  await agent.send('second');
+  assert.equal(sent[1].at(-1)!.content, 'second', 'nothing to say the second time');
+  agent.permissionMode = 'ask';
+  await agent.send('third');
+  assert.match(String(sent[2].at(-1)!.content), /Permission mode: ask/);
+});
+
+test('notes stay pending when a turn fails, and go in front of attachment parts', async () => {
+  const sent: Message[][] = [];
+  let calls = 0;
+  const stream = (async function* (messages: Message[]) {
+    sent.push(messages.map((m) => ({ ...m })));
+    if (calls++ === 0) throw new Error('network down');
+    yield* textChunks('ok');
+  }) as unknown as ChatStream;
+  const agent = new Agent(workspace, 'm', { confirm: async () => true }, stream);
+  agent.note('n');
+  await assert.rejects(agent.send('x'), /network down/);
+  await agent.send([{ type: 'text', text: 'look' }]);
+  assert.deepEqual(sent[1].at(-1)!.content, [{ type: 'text', text: '[Session note: n]' }, { type: 'text', text: 'look' }]);
+  assert.equal(agent.history.length, 3, 'the failed message was rolled back');
 });

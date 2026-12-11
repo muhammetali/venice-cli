@@ -155,3 +155,35 @@ test('executeWorkspaceTool reports each call and returns its result', async () =
   assert.match(result, /src\/a\.ts/);
   assert.match(await executeWorkspaceTool(workspace, 'list_files', '', approve), /src\//);
 });
+
+test('hidden paths (deny read rules) are left out of listings and cannot be read or written', async () => {
+  const local = setup();
+  try {
+    fs.mkdirSync(path.join(local.root, 'private'));
+    fs.writeFileSync(path.join(local.root, 'private', 'plan.md'), 'secret plan');
+    local.workspace.hidden = (rel) => (rel === 'private' || rel.startsWith('private/') ? 'rule deny read private' : undefined);
+    assert.doesNotMatch(local.workspace.list('.', true), /private/);
+    assert.throws(() => local.workspace.read('private/plan.md'), /blocked: rule deny read private/);
+    const result = await executeWorkspaceTool(local.workspace, 'write_file', JSON.stringify({ path: 'private/new.md', content: 'x' }), approve);
+    assert.match(result, /^ERROR: Access to this path is blocked/);
+    assert.equal(fs.existsSync(path.join(local.root, 'private', 'new.md')), false);
+  } finally {
+    fs.rmSync(local.base, { recursive: true, force: true });
+  }
+});
+
+test('a refused write tells the model why and changes nothing; onWrite sees only real writes', async () => {
+  const local = setup();
+  try {
+    const changes: unknown[] = [];
+    local.workspace.onWrite = (change) => changes.push(change);
+    const refused = await local.workspace.write('src/a.ts', 'new', async () => ({ refused: 'the session is in plan mode (read only)' }));
+    assert.match(refused, /NOT made: the session is in plan mode \(read only\)\. The file is unchanged\. Do not retry it\./);
+    assert.equal(fs.readFileSync(path.join(local.root, 'src', 'a.ts'), 'utf8'), 'one\ntwo\nthree');
+    assert.equal(changes.length, 0);
+    await local.workspace.write('x/y/z.txt', 'hi', approve);
+    assert.deepEqual(changes, [{ path: 'x/y/z.txt', before: null, after: 'hi', createdDirs: ['x', 'x/y'] }]);
+  } finally {
+    fs.rmSync(local.base, { recursive: true, force: true });
+  }
+});

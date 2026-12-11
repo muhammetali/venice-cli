@@ -142,13 +142,27 @@ venice                       # or: venice session --dir ~/my-project --model kim
 Change: README.md
   ...
 + ## Usage
-Apply this change? (y/n) y
+Apply this change? (y)es, (n)o, (a)lways for this file y
   applied
 
 > summarise @report.pdf and compare it with @photo.jpg
 ```
 
-- The model lists and reads files itself. **Every write shows a diff and waits for `y`.**
+- The model lists and reads files itself. **In the default mode every write shows a diff and waits for `y`** (`a` approves that file for the rest of the session).
+- **Permission modes**, switched with Shift+Tab and shown in the status bar:
+  - `ask` (default): every write asks for approval.
+  - `auto-edit`: writes inside the folder are applied without asking; the diff is still printed, and `/undo` reverts them.
+  - `plan`: read only. The model is not even offered the write tools, so it investigates and proposes a plan.
+
+  The mode and the rules are enforced by the CLI, not by the model, so they hold for every model. `/settings mode <mode>` sets the mode new sessions start in.
+- **Rules** (`/permissions`), saved per folder in `~/.venice/permissions.json` (never in the folder, so a cloned repository cannot grant itself access):
+  - `/permissions allow write src/**`: write there without asking.
+  - `/permissions deny write dist/**`: never write there, in any mode.
+  - `/permissions deny read docs/private`: hide it from the model entirely (listing, reading and writing).
+  - `/permissions remove <n>` removes a rule; `/permissions` lists them.
+
+  Patterns are relative to the folder: `**` crosses folders, `*` does not, a name without `/` (such as `*.md`) matches in any folder, and a folder covers its contents. Deny rules win, then plan mode, then allow rules, then auto-edit.
+- **`/undo`** reverts the files the model changed in its last turn (new files are deleted); run it again for the turn before. A file that changed since is left alone and reported.
 - It works only inside the folder; `../` and symbolic links cannot leave it. `.env` files (except `.env.example`), private keys, `.credentials*`, `.git` and `node_modules` are blocked for reading, listing, writing and `@` attachments.
 - `@path` attaches a file, image, audio or video to your message (paths relative to the folder, or `~/...`).
 - Commands:
@@ -159,7 +173,9 @@ Apply this change? (y/n) y
   - `/model [id]`: list the models, or switch to one.
   - `/effort [level]`: set the reasoning effort.
   - `/status`: show the model, context, API key, tier, balance and rate limits.
-  - `/settings [key value]`: show or change the saved settings `model`, `effort`, `statusline` and `autosave`.
+  - `/permissions [args]`: show or change the permission mode and rules (see above).
+  - `/undo`: revert the model's last file changes.
+  - `/settings [key value]`: show or change the saved settings `model`, `effort`, `mode`, `statusline` and `autosave`.
   - `/usage`: show the tokens used in this session.
   - `/exit` (`/quit`, Ctrl+D): quit.
 
@@ -178,7 +194,7 @@ Apply this change? (y/n) y
   ▓▓░░░░░░ 21% 54k  ⎇ main*  ● my-project  ⌂ …a1b2c3
   ```
 
-  The first line has a bear whose mood follows context pressure and effort, the model, the effort, the share of the rate-limit window used and the balance. The second line has the context bar (green, then yellow from 50% and red from 80%), the git branch (`*` when tracked files changed), the folder and the end of the API key. Turn it off with `/settings statusline off`.
+  The first line has a bear whose mood follows context pressure and effort, the model, the effort, the permission mode, the share of the rate-limit window used and the balance. The second line has the context bar (green, then yellow from 50% and red from 80%), the git branch (`*` when tracked files changed), the folder and the end of the API key. Turn it off with `/settings statusline off`.
 - Conversations are saved after every reply in `~/.venice/sessions/`, readable only by you. Attachments are stored as placeholders such as `[image]`. `venice --continue` (`-c`) continues the folder's last session, and `venice --resume <id>` continues a specific one. Turn saving off with `/settings autosave off`.
 - Limits: files up to 256 KB are read and 1 MB written; one message may take up to 25 tool rounds.
 - The session needs a terminal. In scripts and pipes, `venice` alone prints the help as before.

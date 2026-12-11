@@ -185,3 +185,12 @@ test('balancesOf keeps only real numbers', () => {
   assert.deepEqual(balancesOf(account), { balanceDiem: 3.5 });
   assert.deepEqual(balancesOf(undefined), {});
 });
+
+test('the status bar shows the permission mode after the effort', () => {
+  const bar = (mode: string) => formatStatusBar({ model: 'm', contextTokens: 0, effort: 'high', mode, tick: CALM }, undefined, plainPaint)[0];
+  assert.match(bar('ask'), / · high · ask$/);
+  assert.match(bar('auto-edit'), / · high · ⏵⏵ auto-edit$/);
+  assert.match(bar('plan'), / · high · ⏸ plan$/);
+  const tagged = formatStatusBar({ model: 'm', contextTokens: 0, mode: 'auto-edit', tick: CALM }, undefined, tagPaint)[0];
+  assert.match(tagged, /<y>⏵⏵ auto-edit<\/y>/);
+});

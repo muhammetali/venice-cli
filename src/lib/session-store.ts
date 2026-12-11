@@ -10,6 +10,7 @@ import * as path from 'node:path';
 import { ensureConfigDir, getConfigDir } from './config.js';
 import { writeFileAtomic } from './safe-write.js';
 import { REASONING_EFFORTS, type ReasoningEffort } from './structured-output.js';
+import { isPermissionMode, type PermissionMode } from './permissions.js';
 import { messageContentToText, type Message } from '../types/index.js';
 
 /** Saved sessions kept on disk; the oldest are removed past this. */
@@ -40,7 +41,9 @@ export interface SessionRecord {
 export interface SessionSettings {
   /** Reasoning effort for new sessions; undefined leaves it to the model. */
   effort?: ReasoningEffort;
-  /** Show the status line above the prompt. */
+  /** Permission mode new sessions start in; undefined is ask. */
+  mode?: PermissionMode;
+  /** Show the status bar. */
   statusline: boolean;
   /** Save the conversation after every reply. */
   autosave: boolean;
@@ -222,6 +225,7 @@ export function loadSessionSettings(baseDir?: string): SessionSettings {
   if (!isRecord(parsed)) return settings;
   if (typeof parsed.statusline === 'boolean') settings.statusline = parsed.statusline;
   if (typeof parsed.autosave === 'boolean') settings.autosave = parsed.autosave;
+  if (typeof parsed.mode === 'string' && isPermissionMode(parsed.mode)) settings.mode = parsed.mode;
   if (typeof parsed.effort === 'string' && REASONING_EFFORTS.includes(parsed.effort as ReasoningEffort)) {
     settings.effort = parsed.effort as ReasoningEffort;
   }

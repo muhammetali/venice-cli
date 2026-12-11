@@ -3,6 +3,7 @@
  * typed line, and the suggestions shown under the prompt and used by Tab.
  */
 
+import { PERMISSION_MODE_DESCRIPTIONS, PERMISSION_MODES } from './permissions.js';
 import { REASONING_EFFORTS } from './structured-output.js';
 
 export interface SlashCommandInfo {
@@ -21,16 +22,19 @@ export const SLASH_COMMANDS: readonly SlashCommandInfo[] = [
   { name: 'model', args: '[id]', description: 'Show the models, or change the model for this session' },
   { name: 'effort', args: '[level]', description: 'Show or set the reasoning effort' },
   { name: 'status', description: 'Model, context, API key, balance and rate limits' },
+  { name: 'permissions', aliases: ['perms'], args: '[args]', description: 'Show or change the permission mode and rules' },
+  { name: 'undo', description: "Revert the files changed in the model's last turn" },
   { name: 'settings', aliases: ['config'], args: '[key value]', description: 'Show or change saved settings' },
   { name: 'usage', description: 'Tokens used in this session' },
   { name: 'exit', aliases: ['quit'], description: 'Quit (or Ctrl+D)' },
 ];
 
-export const SETTING_KEYS = ['model', 'effort', 'statusline', 'autosave'] as const;
+export const SETTING_KEYS = ['model', 'effort', 'mode', 'statusline', 'autosave'] as const;
 
 const SETTING_DESCRIPTIONS: Record<(typeof SETTING_KEYS)[number], string> = {
   model: 'Default model for new sessions',
   effort: 'Default reasoning effort',
+  mode: 'Permission mode new sessions start in (ask|auto-edit|plan)',
   statusline: 'Status bar under the prompt (on|off)',
   autosave: 'Save the conversation after every reply (on|off)',
 };
@@ -50,8 +54,9 @@ function helpText(): string {
     'Type / to see the commands as you write; Tab completes the highlighted one.',
     `Effort levels: ${EFFORT_VALUES.join(', ')}.`,
     'Attach a file or image by writing @path, e.g. "summarise @report.pdf".',
-    'The model can list and read files in the folder; every write is shown as a',
-    'diff and needs your approval. Ctrl+C cancels the current reply.',
+    'The model can list and read files in the folder. In ask mode every write is',
+    'shown as a diff and needs your approval; Shift+Tab switches between ask,',
+    'auto-edit and plan (read only). Ctrl+C cancels the current reply.',
   ].join('\n');
 }
 
@@ -67,6 +72,8 @@ export type SlashCommand =
   | { kind: 'effort'; level?: string }
   | { kind: 'status' }
   | { kind: 'settings'; key?: string; value?: string }
+  | { kind: 'permissions'; args?: string }
+  | { kind: 'undo' }
   | { kind: 'exit' }
   | { kind: 'unknown'; name: string };
 
@@ -106,6 +113,10 @@ export function parseSlashCommand(line: string): SlashCommand | undefined {
       return { kind: 'status' };
     case 'settings':
       return { kind: 'settings', key: rest[0]?.toLowerCase(), value: rest.slice(1).join(' ').trim() || undefined };
+    case 'permissions':
+      return { kind: 'permissions', args: remainder };
+    case 'undo':
+      return { kind: 'undo' };
     case 'exit':
       return { kind: 'exit' };
     default:
@@ -132,7 +143,15 @@ export interface SuggestionContext {
   sessions?: readonly { title: string }[];
 }
 
-export const MAX_SUGGESTIONS = 10;
+export const MAX_SUGGESTIONS = 12;
+
+const MODE_VALUES = PERMISSION_MODES.map((value) => ({ value, description: PERMISSION_MODE_DESCRIPTIONS[value] }));
+const PERMISSION_OPTIONS = [
+  { value: 'mode', description: 'Show or change the permission mode' },
+  { value: 'allow', description: 'allow write <pattern>: write there without asking' },
+  { value: 'deny', description: 'deny read|write <pattern>: keep the model out' },
+  { value: 'remove', description: 'remove <n>: remove a rule' },
+];
 
 function valueSuggestions(prefix: string, typed: string, values: readonly { value: string; description?: string }[]): Suggestion[] {
   const lower = typed.toLowerCase();
@@ -178,13 +197,28 @@ export function slashSuggestions(line: string, context: SuggestionContext = {}):
   else if (name === 'resume' && words.length === 1) {
     const sessions = (context.sessions ?? []).map((session, index) => ({ value: String(index + 1), description: session.title }));
     result = valueSuggestions(`/${typed} `, words[0], sessions);
+  } else if (name === 'permissions') {
+    const first = words[0].toLowerCase();
+    if (words.length === 1) {
+      result = valueSuggestions(`/${typed} `, words[0], PERMISSION_OPTIONS)
+        .map((suggestion) => ({ ...suggestion, value: `${suggestion.value} `, submit: suggestion.label === 'mode' }));
+    } else if (words.length === 2 && first === 'mode') {
+      result = valueSuggestions(`/${typed} ${words[0]} `, words[1], MODE_VALUES);
+    } else if (words.length === 2 && (first === 'allow' || first === 'deny')) {
+      const targets = first === 'allow' ? [{ value: 'write' }] : [{ value: 'read' }, { value: 'write' }];
+      result = valueSuggestions(`/${typed} ${words[0]} `, words[1], targets)
+        .map((suggestion) => ({ ...suggestion, value: `${suggestion.value} `, submit: false }));
+    }
   } else if (name === 'settings') {
     if (words.length === 1) {
       result = valueSuggestions(`/${typed} `, words[0], SETTING_KEYS.map((key) => ({ value: key, description: SETTING_DESCRIPTIONS[key] })))
         .map((suggestion) => ({ ...suggestion, value: `${suggestion.value} `, submit: false }));
     } else if (words.length === 2) {
       const key = words[0].toLowerCase();
-      const values = key === 'model' ? models : key === 'effort' ? efforts : key === 'statusline' || key === 'autosave' ? switches : [];
+      const values = key === 'model' ? models
+        : key === 'effort' ? efforts
+          : key === 'mode' ? MODE_VALUES
+            : key === 'statusline' || key === 'autosave' ? switches : [];
       result = valueSuggestions(`/${typed} ${words[0]} `, words[1], values);
     }
   }

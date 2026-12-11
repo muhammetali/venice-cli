@@ -8,6 +8,7 @@ import {
   formatMenu,
   formatSessionList,
   lastReplyPreview,
+  modeHint,
   parseEffort,
   parseSettingChange,
   parseSlashCommand,
@@ -185,4 +186,18 @@ test('formatMenu marks the highlighted entry and keeps every line within the wid
   ]);
   for (const line of formatMenu(menu, 30, { cyan: (t) => t, dim: (t) => t })) assert.ok(line.length <= 30, line);
   assert.equal(formatMenu(menu, 80, paint, 9)[1].startsWith('<❯ >'), true, 'an out-of-range highlight sticks to the last entry');
+});
+
+test('parseSettingChange reads the default permission mode', () => {
+  assert.deepEqual(parseSettingChange('mode', 'auto'), { key: 'mode', value: 'auto-edit' });
+  assert.throws(() => parseSettingChange('mode', 'yolo'), /Unknown mode/);
+});
+
+test('modeHint names the mode with the Shift+Tab hint, and drops the hint when narrow', () => {
+  const id = (text: string) => text;
+  const plain = { bold: id, dim: id, red: id, yellow: id, green: id, cyan: id, magenta: id };
+  assert.equal(modeHint('auto-edit', 80, plain), '⏵⏵ auto-edit on (shift+tab to cycle)');
+  assert.equal(modeHint('plan', 80, plain), '⏸ plan mode on (read only) (shift+tab to cycle)');
+  assert.equal(modeHint('auto-edit', 16, plain), '⏵⏵ auto-edit on');
+  assert.equal(modeHint('plan', 10, plain), '⏸ plan mo…');
 });

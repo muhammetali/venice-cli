@@ -147,3 +147,11 @@ test('settings default when missing or broken, and persist when saved', () => {
   fs.writeFileSync(path.join(base, 'session-settings.json'), 'garbage');
   assert.deepEqual(loadSessionSettings(base), DEFAULT_SESSION_SETTINGS);
 });
+
+test('the default permission mode is saved and an unknown one ignored', () => {
+  const base = tempBase();
+  saveSessionSettings({ statusline: true, autosave: true, mode: 'plan' }, base);
+  assert.equal(loadSessionSettings(base).mode, 'plan');
+  fs.writeFileSync(path.join(base, 'session-settings.json'), '{"mode":"yolo"}');
+  assert.equal(loadSessionSettings(base).mode, undefined);
+});
