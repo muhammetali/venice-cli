@@ -63,6 +63,8 @@ export interface StatusInfo {
   /** The model's context window, when the catalog gave it. */
   contextLimit?: number;
   effort?: ReasoningEffort;
+  /** false when the model has no reasoning effort: the bar says "effort n/a". Unknown counts as supported. */
+  effortSupported?: boolean;
   /** The permission mode: ask, auto-edit or plan. */
   mode?: string;
   keyHint?: string;
@@ -200,13 +202,16 @@ function contextTone(percent: number): Tone {
  */
 export function formatStatusBar(info: StatusInfo, width: number | undefined, paint: Painter): [string, string] {
   const percent = contextPercent(info.contextTokens, info.contextLimit);
-  const { pet, tone } = petFor(percent, info.effort, info.tick ?? Math.floor(Date.now() / 1000));
+  const effort = info.effortSupported === false ? undefined : info.effort;
+  const { pet, tone } = petFor(percent, effort, info.tick ?? Math.floor(Date.now() / 1000));
   const limits = info.limits ?? {};
 
   const first: Part[] = [
     { text: pet, tone, gap: '' },
     { text: info.model, tone: 'bold', gap: '  ' },
-    { text: info.effort ?? 'default effort', tone: info.effort ? 'plain' : 'dim', gap: ' · ' },
+    info.effortSupported === false
+      ? { text: 'effort n/a', tone: 'dim', gap: ' · ' }
+      : { text: effort ?? 'default effort', tone: effort ? 'plain' : 'dim', gap: ' · ' },
   ];
   if (info.mode) first.push(modePart(info.mode));
   const right: Part[] = [];

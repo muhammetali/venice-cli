@@ -5,6 +5,8 @@ import test from 'node:test';
 import {
   argvWithDefaultCommand,
   collectMentions,
+  describeEffort,
+  effortSupport,
   formatMenu,
   formatSessionList,
   lastReplyPreview,
@@ -200,4 +202,28 @@ test('modeHint names the mode with the Shift+Tab hint, and drops the hint when n
   assert.equal(modeHint('plan', 80, plain), '⏸ plan mode on (read only) (shift+tab to cycle)');
   assert.equal(modeHint('auto-edit', 16, plain), '⏵⏵ auto-edit on');
   assert.equal(modeHint('plan', 10, plain), '⏸ plan mo…');
+});
+
+test('effortSupport reads the catalog: yes, no, or unknown when the model is not in it', () => {
+  assert.equal(effortSupport(undefined), 'unknown');
+  assert.equal(effortSupport({ id: 'a', model_spec: { capabilities: { supportsReasoningEffort: true } } } as never), 'yes');
+  assert.equal(effortSupport({ id: 'b', model_spec: { capabilities: {} } } as never), 'no');
+});
+
+test('describeEffort explains the effort for each kind of model', () => {
+  const yes = describeEffort({ model: 'kimi-k3', effort: 'high', support: 'yes', supporting: [] });
+  assert.equal(yes[0], 'Effort: high');
+  assert.match(yes[1], /^Levels: none, minimal, low, medium, high, xhigh, max, default\./);
+  assert.match(yes[2], /kimi-k3 supports reasoning effort/);
+
+  const no = describeEffort({ model: 'llama', effort: 'high', support: 'no', supporting: ['a', 'b', 'c', 'd', 'e', 'f'] });
+  assert.equal(no[0], 'Effort: n/a');
+  assert.match(no[1], /llama does not support reasoning effort .* none is sent\. Your choice \(high\) is kept/);
+  assert.equal(no[2], 'Models with reasoning effort: a, b, c, d, e, ....');
+  assert.ok(!no.some((line) => line.startsWith('Levels:')), 'no levels for a model that has none');
+  assert.equal(describeEffort({ model: 'llama', effort: undefined, support: 'no', supporting: [] }).length, 2);
+
+  const unknown = describeEffort({ model: 'x', effort: undefined, support: 'unknown', supporting: [] });
+  assert.equal(unknown[0], 'Effort: default');
+  assert.match(unknown[2], /unknown \(the model list is not available\)/);
 });

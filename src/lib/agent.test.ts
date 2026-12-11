@@ -334,3 +334,23 @@ test('notes stay pending when a turn fails, and go in front of attachment parts'
   assert.deepEqual(sent[1].at(-1)!.content, [{ type: 'text', text: '[Session note: n]' }, { type: 'text', text: 'look' }]);
   assert.equal(agent.history.length, 3, 'the failed message was rolled back');
 });
+
+test('the effort is kept but not sent while the model does not support it', async () => {
+  const efforts: (string | undefined)[] = [];
+  const stream = (async function* (_messages: Message[], opts: Parameters<ChatStream>[1]) {
+    efforts.push(opts?.reasoning_effort);
+    yield* textChunks('ok');
+  }) as unknown as ChatStream;
+  const agent = new Agent(workspace, 'plain-model', {
+    confirm: async () => true,
+    supportsEffort: (model) => model !== 'plain-model',
+  }, stream);
+  agent.effort = 'high';
+  assert.equal(agent.sentEffort, undefined);
+  await agent.send('one');
+  agent.model = 'thinking-model';
+  assert.equal(agent.sentEffort, 'high');
+  await agent.send('two');
+  assert.deepEqual(efforts, [undefined, 'high']);
+  assert.equal(agent.effort, 'high', 'the choice itself is never lost');
+});

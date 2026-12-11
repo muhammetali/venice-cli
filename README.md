@@ -171,7 +171,7 @@ Apply this change? (y)es, (n)o, (a)lways for this file y
   - `/resume [n|id]`: list this folder's saved sessions, or continue one.
   - `/compact [focus]`: replace the conversation with a summary to free context.
   - `/model [id]`: list the models, or switch to one.
-  - `/effort [level]`: set the reasoning effort.
+  - `/effort [level]`: set the reasoning effort. Whether a model takes one comes from Venice's model list (`supportsReasoningEffort`). For a model without it the status bar shows `effort n/a`, no levels are offered and none is sent; your choice is kept and comes back with a model that has it. `/effort` alone also names the models that support it.
   - `/status`: show the model, context, API key, tier, balance and rate limits.
   - `/permissions [args]`: show or change the permission mode and rules (see above).
   - `/undo`: revert the model's last file changes.

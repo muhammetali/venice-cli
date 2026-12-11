@@ -74,6 +74,12 @@ export interface AgentHooks {
   onToolEvent?: (event: WorkspaceToolEvent) => void;
   /** Headers of each successful chat response, which carry rate limits and the balance. */
   onResponseHeaders?: (headers: Headers) => void;
+  /**
+   * Whether `model` accepts a reasoning effort. When it returns false the
+   * effort is kept but not sent, so switching back to a model that has it
+   * brings it back. Without the hook the effort is always sent.
+   */
+  supportsEffort?: (model: string) => boolean;
 }
 
 export function agentSystemPrompt(root: string): string {
@@ -170,6 +176,12 @@ export class Agent {
   /** The conversation without the system prompt, as saved for /resume. */
   get conversation(): Message[] {
     return this.messages.slice(1);
+  }
+
+  /** The effort that goes with a request: none when the model does not support one. */
+  get sentEffort(): ReasoningEffort | undefined {
+    if (!this.effort) return undefined;
+    return this.hooks.supportsEffort?.(this.model) === false ? undefined : this.effort;
   }
 
   /** Tokens the conversation takes: the API's count after a reply, an estimate before one. */
@@ -299,7 +311,7 @@ export class Agent {
       model: this.model,
       ...(conversation ? { tools: toolsForMode(this.permissionMode) } : {}),
       venice_parameters: { strip_thinking_response: true },
-      ...(this.effort ? { reasoning_effort: this.effort } : {}),
+      ...(this.sentEffort ? { reasoning_effort: this.sentEffort } : {}),
       ...(this.hooks.onResponseHeaders ? { onHeaders: this.hooks.onResponseHeaders } : {}),
     });
     let text = '';

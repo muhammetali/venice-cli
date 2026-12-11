@@ -194,3 +194,11 @@ test('the status bar shows the permission mode after the effort', () => {
   const tagged = formatStatusBar({ model: 'm', contextTokens: 0, mode: 'auto-edit', tick: CALM }, undefined, tagPaint)[0];
   assert.match(tagged, /<y>⏵⏵ auto-edit<\/y>/);
 });
+
+test('a model without reasoning effort shows "effort n/a", and the pet ignores the effort', () => {
+  const [first] = formatStatusBar({ model: 'm', contextTokens: 0, effort: 'max', effortSupported: false, tick: 5 }, undefined, plainPaint);
+  assert.match(first, /  m · effort n\/a$/);
+  assert.ok(!first.includes('⚡'), 'no max-effort pet for an effort that is not sent');
+  const [unknown] = formatStatusBar({ model: 'm', contextTokens: 0, effort: 'high', tick: CALM }, undefined, plainPaint);
+  assert.match(unknown, / · high$/, 'unknown support shows the level');
+});

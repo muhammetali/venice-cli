@@ -59,6 +59,7 @@ import {
   slashSuggestions,
   type MenuKey,
   type SlashCommand,
+  type SuggestionContext,
 } from '../lib/slash-commands.js';
 import {
   formatRule,
@@ -305,6 +306,52 @@ function supportsEffort(model: Model | undefined): boolean {
   return model?.model_spec?.capabilities?.supportsReasoningEffort === true;
 }
 
+/** Whether the catalog says a model takes a reasoning effort; unknown when the catalog did not load or lacks it. */
+export type EffortSupport = 'yes' | 'no' | 'unknown';
+
+export function effortSupport(model: Model | undefined): EffortSupport {
+  if (!model) return 'unknown';
+  return supportsEffort(model) ? 'yes' : 'no';
+}
+
+/**
+ * What /effort prints: the effort in use and, depending on what the catalog
+ * says about the model, the levels or why there are none. The first line is
+ * the headline, the rest are hints.
+ */
+export function describeEffort(input: {
+  model: string;
+  effort: ReasoningEffort | undefined;
+  support: EffortSupport;
+  /** Other models in the catalog that take an effort. */
+  supporting: readonly string[];
+}): string[] {
+  const levels = `Levels: ${REASONING_EFFORTS.join(', ')}, default. Set it with /effort <level>.`;
+  if (input.support === 'no') {
+    const kept = input.effort ? ` Your choice (${input.effort}) is kept and comes back with a model that has it.` : '';
+    const others = input.supporting.length > 0
+      ? `Models with reasoning effort: ${input.supporting.slice(0, 5).join(', ')}${input.supporting.length > 5 ? ', ...' : ''}.`
+      : undefined;
+    return [
+      'Effort: n/a',
+      `${input.model} does not support reasoning effort (from the model list), so none is sent.${kept}`,
+      ...(others ? [others] : []),
+    ];
+  }
+  if (input.support === 'unknown') {
+    return [
+      `Effort: ${input.effort ?? 'default'}`,
+      levels,
+      `Whether ${input.model} supports it is unknown (the model list is not available); the level is sent as chosen.`,
+    ];
+  }
+  return [
+    `Effort: ${input.effort ?? 'default'}`,
+    levels,
+    `${input.model} supports reasoning effort; how much each level changes is up to the model.`,
+  ];
+}
+
 export async function runSession(options: SessionOptions): Promise<void> {
   const unavailable = promptUnavailableReason();
   if (unavailable) throw new Error(`The interactive session needs a terminal, but ${unavailable}.`);
@@ -327,7 +374,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
 
   let catalog: Model[] | undefined;
   let recentSessions: SessionRecord[] | undefined;
-  const suggestionContext = () => ({
+  const suggestionContext = (): SuggestionContext => ({
     models: (catalog ?? [])
       .filter((model) => model.model_spec?.capabilities?.supportsFunctionCalling !== false)
       .map((model) => model.id),
@@ -335,6 +382,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
       recentSessions ??= listSessions({ root: workspace.root }).slice(0, RESUME_LIST_LENGTH);
       return recentSessions;
     },
+    effortSupported: effortSupport(modelInfo(agent.model)) !== 'no',
   });
 
   // Keys reach readline through this stream, so the menu can take Up, Down,
@@ -419,6 +467,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
     onResponseHeaders: (headers) => {
       limits = { ...limits, ...parseRateLimitHeaders(headers) };
     },
+    supportsEffort: (id) => effortSupport(modelInfo(id)) !== 'no',
     confirm: async ({ path: file, isNew, diff }) => {
       const verdict = policy.decideWrite(file);
       if (verdict.decision === 'deny') {
@@ -467,6 +516,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
     contextTokens: agent.contextTokens,
     contextLimit: modelContext(modelInfo(agent.model)),
     effort: agent.effort,
+    effortSupported: effortSupport(modelInfo(agent.model)) !== 'no',
     mode: policy.mode,
     keyHint,
     limits,
@@ -547,9 +597,8 @@ export async function runSession(options: SessionOptions): Promise<void> {
     if (info?.model_spec?.capabilities?.supportsFunctionCalling === false) {
       console.log(c.yellow(`  ${id} does not support tools: it cannot list, read or change files.`));
     }
-    if (agent.effort && info && !supportsEffort(info)) {
-      agent.effort = undefined;
-      console.log(c.dim(`  ${id} does not support reasoning effort; effort is back to default.`));
+    if (agent.effort && effortSupport(info) === 'no') {
+      console.log(c.dim(`  ${id} does not support reasoning effort; ${agent.effort} is not sent while you use it.`));
     }
     return true;
   };
@@ -566,7 +615,9 @@ export async function runSession(options: SessionOptions): Promise<void> {
     row('Context', contextLimit
       ? `${formatTokens(agent.contextTokens)} / ${formatTokens(contextLimit)} tokens (${percent}%)`
       : `${formatTokens(agent.contextTokens)} tokens`);
-    row('Effort', `${agent.effort ?? 'default'}${info && !supportsEffort(info) ? c.dim(' (not supported by this model)') : ''}`);
+    row('Effort', effortSupport(info) === 'no'
+      ? `n/a ${c.dim(`(not supported by this model${agent.effort ? `; ${agent.effort} kept for models that have it` : ''})`)}`
+      : agent.effort ?? 'default');
     row('Mode', `${policy.mode} ${c.dim(`(${policy.rules.length} rule${policy.rules.length === 1 ? '' : 's'}; /permissions)`)}`);
     row('API key', `${keyHint ?? '(none)'} ${c.dim(`from ${keySource}`)}`);
     row('Tokens', `${agent.usage.prompt_tokens} in, ${agent.usage.completion_tokens} out this session`);
@@ -884,19 +935,20 @@ export async function runSession(options: SessionOptions): Promise<void> {
         }
         return;
       case 'effort': {
+        await catalogReady;
+        const support = effortSupport(modelInfo(agent.model));
         if (!command.level) {
-          console.log(`Effort: ${agent.effort ?? 'default'}`);
-          console.log(c.dim(`Levels: ${REASONING_EFFORTS.join(', ')}, default. Set it with /effort <level>.`));
-          await catalogReady;
-          const info = modelInfo(agent.model);
-          if (info && !supportsEffort(info)) console.log(c.dim(`${agent.model} does not support reasoning effort.`));
+          const supporting = (catalog ?? [])
+            .filter((model) => supportsEffort(model) && model.model_spec?.capabilities?.supportsFunctionCalling !== false)
+            .map((model) => model.id);
+          const [headline, ...hints] = describeEffort({ model: agent.model, effort: agent.effort, support, supporting });
+          console.log(headline);
+          for (const hint of hints) console.log(c.dim(hint));
           return;
         }
         const effort = parseEffort(command.level);
-        await catalogReady;
-        const info = modelInfo(agent.model);
-        if (effort && info && !supportsEffort(info)) {
-          console.log(c.yellow(`${agent.model} does not support reasoning effort. Pick another model with /model.`));
+        if (effort && support === 'no') {
+          console.log(c.yellow(`${agent.model} does not support reasoning effort. Type /effort to see models that do.`));
           return;
         }
         agent.effort = effort;

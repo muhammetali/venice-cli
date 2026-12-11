@@ -172,3 +172,10 @@ test('/permissions and /undo parse, and /permissions offers its options, modes a
   assert.ok(slashSuggestions('/', context).length <= MAX_SUGGESTIONS);
   assert.equal(slashSuggestions('/', context).length, SLASH_COMMANDS.length, 'every command fits in the menu');
 });
+
+test('/effort offers no levels for a model without reasoning effort; /settings effort still does', () => {
+  assert.deepEqual(slashSuggestions('/effort ', { ...context, effortSupported: false }), []);
+  assert.ok(slashSuggestions('/effort ', { ...context, effortSupported: true }).length > 0);
+  assert.ok(slashSuggestions('/effort ', context).length > 0, 'unknown support keeps the levels');
+  assert.ok(slashSuggestions('/settings effort ', { ...context, effortSupported: false }).length > 0);
+});

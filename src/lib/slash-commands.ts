@@ -141,6 +141,8 @@ export interface SuggestionContext {
   models?: readonly string[];
   /** Recent sessions of the folder, as /resume numbers them. */
   sessions?: readonly { title: string }[];
+  /** false when the current model has no reasoning effort: /effort then offers no levels. */
+  effortSupported?: boolean;
 }
 
 export const MAX_SUGGESTIONS = 12;
@@ -193,7 +195,9 @@ export function slashSuggestions(line: string, context: SuggestionContext = {}):
   const words = rest.split(/\s+/);
   let result: Suggestion[] = [];
   if (name === 'model' && words.length === 1) result = valueSuggestions(`/${typed} `, words[0], models);
-  else if (name === 'effort' && words.length === 1) result = valueSuggestions(`/${typed} `, words[0], efforts);
+  else if (name === 'effort' && words.length === 1 && context.effortSupported !== false) {
+    result = valueSuggestions(`/${typed} `, words[0], efforts);
+  }
   else if (name === 'resume' && words.length === 1) {
     const sessions = (context.sessions ?? []).map((session, index) => ({ value: String(index + 1), description: session.title }));
     result = valueSuggestions(`/${typed} `, words[0], sessions);
