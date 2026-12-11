@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Interactive session.** `venice` with no command on a terminal (or `venice session`) keeps one conversation open. The model can list and read the files in the current folder; every write is shown as a diff and applied only after you approve it. Paths cannot leave the folder (symbolic links included), and `.env` files, private keys, credentials, `.git` and `node_modules` are blocked. Attach files with `@path`; `/help`, `/new`, `/model`, `/usage` and `/exit` work inside the session, and Ctrl+C cancels the current reply. Without a terminal, `venice` alone still prints the help.
+
 ### Changed
 
 - **Node.js 22.12 or later is required.**

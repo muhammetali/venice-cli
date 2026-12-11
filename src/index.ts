@@ -30,6 +30,7 @@ import { registerBillingCommand } from './commands/billing.js';
 import { registerKeysCommand } from './commands/keys.js';
 import { registerUpdateCommand } from './commands/update.js';
 import { registerAugmentCommands } from './commands/augment.js';
+import { argvWithDefaultCommand, registerSessionCommand } from './commands/session.js';
 import { chosenOutputFormat, formatError, formatJson, formatWarning, getChalk, reportError } from './lib/output.js';
 import { undeliveredWarnings } from './lib/warnings.js';
 import { runInterruptCleanups } from './lib/interrupt.js';
@@ -97,13 +98,14 @@ async function main() {
   registerBillingCommand(program);
   registerKeysCommand(program);
   registerAugmentCommands(program);
+  registerSessionCommand(program);
   registerUpdateCommand(program);
 
   // Handle errors gracefully
   program.exitOverride();
 
   try {
-    await program.parseAsync(process.argv);
+    await program.parseAsync(argvWithDefaultCommand(process.argv));
   } catch (error: any) {
     // Commander throws on help/version, which is fine
     if (error.code === 'commander.helpDisplayed' || error.code === 'commander.version') {
