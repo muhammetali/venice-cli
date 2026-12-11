@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import type * as readline from 'node:readline';
 import test from 'node:test';
-import { footerPosition, footerSequence, PromptFooter } from './prompt-footer.js';
+import { footerPosition, footerSequence, PromptFooter, promptRule } from './prompt-footer.js';
 
 const ESC = '\x1b';
 
@@ -83,4 +83,33 @@ test('erase wipes the footer but keeps it active; dispose stops listening', () =
   input.emit('keypress');
   assert.equal(input.listenerCount('keypress'), 0);
   assert.equal(output.listenerCount('resize'), 0);
+});
+
+test('promptRule draws a line of the given width, at least one cell', () => {
+  assert.equal(promptRule(5), '─────');
+  assert.equal(promptRule(0), '─');
+  assert.equal(promptRule(3, (text) => `<${text}>`), '<───>');
+});
+
+test('the footer appends the pinned bar to every write, so a clear never leaves it wiped', () => {
+  const input = new EventEmitter();
+  const output = new FakeOutput();
+  const rl = { line: '', getPrompt: () => '> ', getCursorPos: () => ({ rows: 0, cols: 2 }) };
+  const footer = new PromptFooter(
+    rl as unknown as readline.Interface,
+    input as unknown as NodeJS.ReadStream,
+    output as unknown as NodeJS.WriteStream,
+    () => ['menu'],
+    () => '<bar>'
+  );
+  assert.equal(footer.showing, false);
+  footer.show();
+  assert.equal(footer.showing, true);
+  assert.ok(output.written.at(-1)!.endsWith('<bar>'));
+  footer.erase();
+  assert.ok(output.written.at(-1)!.endsWith('<bar>'));
+  footer.hideAfterSubmit();
+  assert.equal(output.written.at(-1), `${ESC}[J<bar>`);
+  assert.equal(footer.showing, false);
+  footer.dispose();
 });

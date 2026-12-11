@@ -44,6 +44,11 @@ export function footerPosition(prompt: string, line: string, cursor: { rows: num
   };
 }
 
+/** A dim horizontal line `width` cells wide, drawn above and below the prompt. */
+export function promptRule(width: number, dim: (text: string) => string = (text) => text): string {
+  return dim('─'.repeat(Math.max(1, width)));
+}
+
 export class PromptFooter {
   private active = false;
   private timer: NodeJS.Timeout | undefined;
@@ -55,7 +60,13 @@ export class PromptFooter {
     private readonly input: NodeJS.ReadStream,
     private readonly output: NodeJS.WriteStream,
     /** The lines to draw for the line typed so far; each must fit the terminal width. */
-    private readonly lines: (typed: string, columns: number) => string[]
+    private readonly lines: (typed: string, columns: number) => string[],
+    /**
+     * Appended to every write. The footer clears to the end of the screen, so
+     * a status bar pinned to the bottom rows draws itself again here, in the
+     * same write, which keeps it from flickering.
+     */
+    private readonly after: () => string = () => ''
   ) {
     // Registered after readline's own listener, so the line is already updated.
     input.on('keypress', this.onKeypress);
@@ -77,13 +88,18 @@ export class PromptFooter {
   hideAfterSubmit(): void {
     if (!this.active) return;
     this.stop();
-    this.output.write(`${ESC}[J`);
+    this.output.write(`${ESC}[J${this.after()}`);
+  }
+
+  /** True while the footer is drawn under an open prompt. */
+  get showing(): boolean {
+    return this.active;
   }
 
   /** Wipes the footer while the prompt is still on screen, e.g. before printing a notice. */
   erase(): void {
     if (!this.active) return;
-    this.output.write(footerSequence(this.position(), []));
+    this.output.write(footerSequence(this.position(), []) + this.after());
   }
 
   render(): void {
@@ -91,7 +107,7 @@ export class PromptFooter {
     const columns = this.output.columns || 80;
     // One column spare: writing the last column makes some terminals wrap.
     const lines = this.lines(this.rl.line, columns - 1);
-    this.output.write(footerSequence(this.position(), lines));
+    this.output.write(footerSequence(this.position(), lines) + this.after());
   }
 
   dispose(): void {

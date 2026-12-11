@@ -171,7 +171,7 @@ Apply this change? (y/n) y
   - Esc closes the menu.
 
   Once the arrows browse history, they keep browsing it. A unique start of a name also runs it (`/res 2`).
-- A two-line status bar under the prompt, after [avenoxstatusline](https://github.com/muhammetali/avenoxstatusline), shows:
+- The prompt sits between two lines, so it is easy to find. A two-line status bar, after [avenoxstatusline](https://github.com/muhammetali/avenoxstatusline), stays on the bottom rows of the terminal for the whole session, also while a reply streams in (on a terminal shorter than 10 rows it goes under the prompt instead). It shows:
 
   ```
   ʕ•ᴥ•ʔ  kimi-k3 · high   req 2% · DIEM 4.50

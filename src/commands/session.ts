@@ -30,7 +30,8 @@ import {
   type SessionRecord,
   type SessionSettings,
 } from '../lib/session-store.js';
-import { PromptFooter } from '../lib/prompt-footer.js';
+import { PinnedStatus } from '../lib/pinned-status.js';
+import { PromptFooter, promptRule } from '../lib/prompt-footer.js';
 import { commandName, FORK_COMMAND } from '../lib/self-update.js';
 import { readForkVersion } from '../lib/fork-version.js';
 import {
@@ -84,6 +85,7 @@ const RESUME_LIST_LENGTH = 10;
 const MODEL_LIST_LENGTH = 30;
 const GIT_INFO_TTL_MS = 5000;
 const MENU_LABEL_WIDTH = 24;
+const STATUS_BAR_ROWS = 2;
 
 export { parseSlashCommand, SESSION_HELP, type SlashCommand } from '../lib/slash-commands.js';
 
@@ -400,22 +402,33 @@ export async function runSession(options: SessionOptions): Promise<void> {
   let git: { branch?: string; dirty?: boolean } = {};
   let gitReadAt = 0;
   const paint = c as unknown as Painter;
-  const footer = new PromptFooter(rl, keys as unknown as NodeJS.ReadStream, process.stdout, (typed, columns) => {
-    const lines = menu.dismissed ? [] : formatMenu(slashSuggestions(typed, suggestionContext()), columns, paint, menu.selected);
-    if (settings.statusline) {
-      lines.push(...formatStatusBar({
-        model: agent.model,
-        contextTokens: agent.contextTokens,
-        contextLimit: modelContext(modelInfo(agent.model)),
-        effort: agent.effort,
-        keyHint,
-        limits,
-        folder: path.basename(workspace.root),
-        ...git,
-      }, columns, paint));
-    }
-    return lines;
+  const statusLines = (columns: number) => formatStatusBar({
+    model: agent.model,
+    contextTokens: agent.contextTokens,
+    contextLimit: modelContext(modelInfo(agent.model)),
+    effort: agent.effort,
+    keyHint,
+    limits,
+    folder: path.basename(workspace.root),
+    ...git,
+  }, columns, paint);
+  // The status bar stays on the bottom rows of the terminal, also while a
+  // reply streams in. On a terminal too short for that it goes under the prompt.
+  const pinned = new PinnedStatus(process.stdout, {
+    reserved: STATUS_BAR_ROWS,
+    lines: statusLines,
+    redrawBelow: () => {
+      if (!footer.showing) return false;
+      footer.render();
+      return true;
+    },
   });
+  const footer = new PromptFooter(rl, keys as unknown as NodeJS.ReadStream, process.stdout, (typed, columns) => {
+    const lines = [promptRule(columns, c.dim)];
+    if (!menu.dismissed) lines.push(...formatMenu(slashSuggestions(typed, suggestionContext()), columns, paint, menu.selected));
+    if (settings.statusline && !pinned.active) lines.push(...statusLines(columns));
+    return lines;
+  }, () => pinned.sequence());
 
   let sessionId = resumed?.id ?? newSessionId();
   let createdAt = resumed?.createdAt ?? new Date().toISOString();
@@ -566,6 +579,8 @@ export async function runSession(options: SessionOptions): Promise<void> {
         break;
       case 'statusline':
         settings.statusline = change.value;
+        if (change.value) pinned.start();
+        else pinned.stop();
         console.log(c.dim(`Status line ${change.value ? 'on' : 'off'}.`));
         break;
       case 'autosave':
@@ -610,6 +625,8 @@ export async function runSession(options: SessionOptions): Promise<void> {
     console.log();
   }
 
+  if (settings.statusline) pinned.start();
+
   for (;;) {
     if (Date.now() - gitReadAt > GIT_INFO_TTL_MS) {
       git = readGitInfo(workspace.root);
@@ -617,6 +634,9 @@ export async function runSession(options: SessionOptions): Promise<void> {
     }
     recentSessions = undefined;
     let line: string;
+    let raw: string;
+    // The line above the prompt; the footer draws the one below it.
+    process.stdout.write(`${promptRule((process.stdout.columns || 80) - 1, c.dim)}\n`);
     try {
       const answer = ask(rl, c.bold('> '), undefined, () => {
         menuActive = false;
@@ -625,12 +645,20 @@ export async function runSession(options: SessionOptions): Promise<void> {
       Object.assign(menu, newMenuState());
       menuActive = true;
       footer.show();
-      line = (await answer).trim();
+      raw = await answer;
+      line = raw.trim();
     } catch {
       menuActive = false;
       break; // Ctrl+D or closed
     }
-    if (line === '') continue;
+    if (line === '') {
+      // Enter on an empty prompt: take back the prompt and the line above it,
+      // so the box stays where it is instead of stacking up.
+      if (displayWidth(raw) + 2 < (process.stdout.columns || 80)) {
+        process.stdout.write(`\x1b[2A\r\x1b[J${pinned.sequence()}`);
+      }
+      continue;
+    }
 
     const command = parseSlashCommand(line);
     if (command) {
@@ -768,6 +796,7 @@ export async function runSession(options: SessionOptions): Promise<void> {
   }
 
   footer.dispose();
+  pinned.stop();
   rl.close();
   process.stdin.off('keypress', onStdinKey);
   if (process.stdin.isTTY) process.stdin.setRawMode(false);
