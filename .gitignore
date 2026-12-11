@@ -38,5 +38,5 @@ coverage/
 # Local temporary artifacts
 tmp/
 
-# Local project notes (not for the repository)
-NOTLAR.md
+# Local Claude Code guidance (not for the repository)
+CLAUDE.md
